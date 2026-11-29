@@ -36,6 +36,11 @@ public:
 	void UpdateAI(uint32 diff) override;
 	void DamageTaken(Unit* attacker, uint32& damage, DamageEffectType damageType) override;
 	virtual void ResetBotAI();
+    void OnWorldGraveyardRevive();
+    void OnResurrectionRecoveryArrival(Position const& objective);
+    FelsoriaResurrectionRecovery::Intent ResurrectionRecoveryIntent();
+    bool ResurrectionRecoveryScriptOwned() { return m_DrivingPVP || !m_WarfareTargetID.IsEmpty() || HasCruxMovement(); }
+    bool ResurrectionRecoveryResting() { return m_UseFood.HasFoodState() || m_RecoveryMaintenance; }
 	void SetResetAI() { m_HasReset = false; }
 	void SetDrivingPVP(bool driving);
 	void SetWarfareTarget(Unit* pTarget);
@@ -144,6 +149,7 @@ protected:
     ObjectGuid m_WorldProgressTarget, m_WorldBlockedTarget;
     Position m_WorldProgressPosition, m_WarfareProgressPosition;
     uint32 m_WorldProgressTime=0, m_WorldBlockedUntil=0, m_WarfareProgressTime=0;
+    bool m_RecoveryMaintenance = false;
 
 	bool m_HasReset;
 

@@ -2589,6 +2589,8 @@ class Player : public Unit, public GridObject<Player>
         void ResurrectPlayer(float restore_percent, bool applySickness = false);
         void BuildPlayerRepop();
         void RepopAtGraveyard(bool outInstance = false);
+        WorldLocation GetGraveyardTeleportLocation();
+        bool IsLeavingWorldBotGraveyard() const;
 
         void DurabilityLossAll(double percent, bool inventory, bool withMods);
         void DurabilityLoss(Item* item, double percent);
@@ -2627,6 +2629,7 @@ class Player : public Unit, public GridObject<Player>
         WorldLocation& GetTeleportDest() { return m_teleport_dest; }
         uint32 GetTeleportOptions() { return m_teleport_options; }
         bool IsBeingTeleported() const { return mSemaphoreTeleport_Near || mSemaphoreTeleport_Far; }
+        bool IsTeleportPending() const { return IsBeingTeleported() || IsHasDelayedTeleport() || IsHasGlobalTeleport(); }
         bool IsTaxiMapTransferPending() const { return IsBeingTeleported() || m_bHasglobalTeleport; }
         bool IsBeingTeleportedNear() const { return mSemaphoreTeleport_Near; }
         bool IsBeingTeleportedFar() const { return mSemaphoreTeleport_Far; }

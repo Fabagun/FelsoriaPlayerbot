@@ -14,6 +14,8 @@
 #include "BotActivityPolicy.h"
 #include "BotGroupAI.h"
 #include "BotFieldAI.h"
+#include "BotBGAIMovement.h"
+#include "MoveSpline.h"
 #include "LFGMgr.h"
 #include "CharacterPackets.h"
 #include "MiscPackets.h"
@@ -21,6 +23,8 @@
 #include "DB2Stores.h"
 #include "LFGPacketsCommon.h"
 #include "Corpse.h"
+#include "MotionMaster.h"
+#include <algorithm>
 #include <cmath>
 
 PlayerBotSession::PlayerBotSession(uint32 id, std::string &name, AccountTypes sec, uint8 expansion, time_t mute_time, LocaleConstant locale, uint32 recruiter, bool isARecruiter) :
@@ -121,7 +125,15 @@ bool PlayerBotSession::Update(uint32 diff, Map *map)
                 bot->GetGUIDLow(), bot->GetMapId(), uint32(bot->IsBeingTeleportedFar()));
         }
     if (!GetPlayer() && !PlayerLoading())
+    {
         m_dynamicManagedLogout = false;
+        if (!m_resurrectionCharacter.IsEmpty())
+            ClearResurrectionRecovery();
+    }
+    if (m_resurrectionReview)
+        if (Player* bot = GetPlayer())
+            if (bot->IsTeleportPending() || bot->IsChangeMap())
+                FinishResurrectionRecovery(bot, "other_teleport");
     if (!m_dynamicLogin.load() && !PlayerLoading())
     {
         uint64 login = m_dynamicOperation.Token(FelsoriaDynamicLifecycle::Operation::Login);
@@ -210,12 +222,15 @@ bool PlayerBotSession::Update(uint32 diff, Map *map)
 	if (dynamicGuid && !GetPlayer() && !PlayerLoading())
 	{
 		m_dynamicLogin.store(0);
+        if (!m_resurrectionCharacter.IsEmpty())
+            ClearResurrectionRecovery();
 		// A session may be reused for another character after a logout. Never
 		// carry a completed placement or phase lease into the new login.
 		{
 			std::lock_guard<std::mutex> lock(m_dynamicOpLock);
 			m_dynamicPlacement = DynamicPlacement{};
 			m_dynamicPhase = DynamicPhase{};
+            m_dynamicGraveyardHandoff = DynamicGraveyardHandoff{};
 			m_dynamicPlacementComplete.store(false);
 			m_dynamicPhaseApplied = false;
 		}
@@ -249,6 +264,8 @@ bool PlayerBotSession::Update(uint32 diff, Map *map)
         if (m_dynamicAwaitingWorldPlacement.load() && bot->IsVisible())
             bot->SetVisible(false);
 	ProcessDynamicWorldRevive();
+	if (map != GetMap()) // A graveyard transfer can move the session to another map thread.
+		return updateResult;
 	{
 		DynamicPlacement placement;
 		{
@@ -421,6 +438,8 @@ bool PlayerBotSession::Update(uint32 diff, Map *map)
 		}
 	}
 	ProcessNoWorld(diff);
+    if (m_resurrectionReview && map && map == GetMap())
+        UpdateResurrectionRecovery();
     // Dynamic field bots are attackable in contested and enemy territory.
     // Area overrides and sanctuaries take precedence over a broad zone mask.
     if (m_dynamicPvPTick <= diff)
@@ -574,74 +593,453 @@ bool PlayerBotSession::HandlesDynamicWorldRevive(Player const* player) const
 		(requiredClass && requiredClass == player->getClass());
 }
 
+namespace
+{
+constexpr float WorldGraveyardExitRadius = 22.0f;
+}
+
+bool PlayerBotSession::IsLeavingDynamicGraveyard(Player const* player) const
+{
+    return player && m_dynamicGraveyardExitGuid == player->GetGUID() && player->isAlive() &&
+        player->IsInWorld() && !player->InBattleground() && !player->InArena() &&
+        !player->IsTeleportPending() && m_dynamicGraveyardExitLocation.GetMapId() == player->GetMapId() &&
+        m_dynamicGraveyardExitInstance == player->GetInstanceId() &&
+        std::chrono::steady_clock::now() < m_dynamicGraveyardExitUntil &&
+        player->GetExactDist2dSq(&m_dynamicGraveyardExitLocation) <
+            WorldGraveyardExitRadius * WorldGraveyardExitRadius;
+}
+
+bool PlayerBotSession::HasDynamicGraveyardRecovery(Player const* player) const
+{
+    return IsLeavingDynamicGraveyard(player) || (player && !player->isAlive() &&
+        m_dynamicDeathGuid == player->GetGUID() && m_dynamicDeathGraveyard.GetMapId() != MAPID_INVALID &&
+        std::chrono::steady_clock::now() < m_dynamicDeathRetryAt);
+}
+
+bool PlayerBotSession::GetDynamicGraveyardOrigin(Player const* player, uint32& map,
+    uint32& zone, uint32& instance) const
+{
+    // A completed resurrection can cross a zone boundary without a change of map.
+    auto const& handoff = m_dynamicGraveyardHandoff;
+    if (handoff.guid.IsEmpty() || !player || player->GetGUID() != handoff.guid ||
+        !player->IsInWorld() || player->IsTeleportPending() ||
+        player->InBattleground() || player->InArena() || player->GetMapId() != handoff.map ||
+        player->GetZoneId() != handoff.zone || player->GetInstanceId() != handoff.instance ||
+        std::chrono::steady_clock::now() >= handoff.until)
+        return false;
+
+    map = handoff.fromMap;
+    zone = handoff.fromZone;
+    instance = handoff.fromInstance;
+    return zone != 0;
+}
+
+bool PlayerBotSession::UpdateDynamicGraveyardExit(Player* player)
+{
+    if (m_dynamicGraveyardExitGuid.IsEmpty())
+        return false;
+    if (!IsLeavingDynamicGraveyard(player))
+    {
+        m_dynamicGraveyardExitGuid.Clear();
+        return false;
+    }
+
+    auto const now = std::chrono::steady_clock::now();
+    if (now >= m_dynamicGraveyardExitRetryAt && player->CanFreeMove() &&
+        !player->HasUnitState(UNIT_STATE_CASTING) && !player->IsFalling() &&
+        !player->GetTransport() && !player->GetVehicleBase() && player->movespline->Finalized())
+    {
+        m_dynamicGraveyardExitRetryAt = now + std::chrono::seconds(2);
+        BotBGAIMovement::StartWorldGraveyardExit(*player, m_dynamicGraveyardExitLocation, WorldGraveyardExitRadius);
+    }
+    return true;
+}
+
 void PlayerBotSession::ProcessDynamicWorldRevive()
 {
 	Player* bot = GetPlayer();
-	if (!bot || !HandlesDynamicWorldRevive(bot) || bot->isAlive())
+	if (!bot || bot->isAlive() || bot->InBattleground() || bot->InArena())
 	{
 		m_dynamicDeathGuid = ObjectGuid::Empty;
 		return;
 	}
 
-	// Observe death from the session, independent of field/group AI movement and setup gates.
-	// Bind the timer and position to this character and map, never to a recycled session.
-	if (m_dynamicDeathGuid != bot->GetGUID() || m_dynamicDeathMap != bot->GetMapId() ||
-		m_dynamicDeathInstance != bot->GetInstanceId())
+	if (!bot->IsInWorld() || bot->IsTeleportPending() || bot->IsChangeMap() || bot->GetMap() != GetMap())
+		return;
+
+	bool const sameCharacter = m_dynamicDeathGuid == bot->GetGUID();
+	bool const sameDeathMap = m_dynamicDeathMap == bot->GetMapId() &&
+		m_dynamicDeathInstance == bot->GetInstanceId();
+	bool const atSelectedGraveyard = sameCharacter &&
+		bot->GetMapId() == m_dynamicDeathGraveyard.GetMapId() &&
+		(m_dynamicDeathMap != bot->GetMapId() || sameDeathMap) &&
+		bot->GetExactDistSq(&m_dynamicDeathGraveyard) <= 4.0f;
+
+	if (!atSelectedGraveyard)
 	{
-		m_dynamicDeathGuid = bot->GetGUID();
-		m_dynamicDeathMap = bot->GetMapId();
-		m_dynamicDeathInstance = bot->GetInstanceId();
-		m_dynamicDeathSince = std::chrono::steady_clock::now();
-		m_dynamicDeathX = bot->GetPositionX();
-		m_dynamicDeathY = bot->GetPositionY();
-		m_dynamicDeathZ = bot->GetPositionZ();
-		m_dynamicDeathO = bot->GetOrientation();
-		if (Corpse const* corpse = bot->GetCorpse())
-			if (corpse->GetMapId() == m_dynamicDeathMap &&
-				corpse->GetInstanceId() == m_dynamicDeathInstance)
-			{
-				m_dynamicDeathX = corpse->GetPositionX();
-				m_dynamicDeathY = corpse->GetPositionY();
-				m_dynamicDeathZ = corpse->GetPositionZ();
-				m_dynamicDeathO = corpse->GetOrientation();
-			}
+		if (!HandlesDynamicWorldRevive(bot))
+		{
+			m_dynamicDeathGuid = ObjectGuid::Empty;
+			return;
+		}
+
+		auto const now = std::chrono::steady_clock::now();
+		if (!sameCharacter || !sameDeathMap)
+		{
+			// Never carry the timer or destination into a recycled character or map instance.
+			m_dynamicDeathGuid = bot->GetGUID();
+			m_dynamicDeathMap = bot->GetMapId();
+            m_dynamicDeathZone = bot->GetZoneId();
+			m_dynamicDeathInstance = bot->GetInstanceId();
+			m_dynamicDeathSince = now;
+            if (FelsoriaResurrectionRecovery::Enabled())
+                m_resurrectionDeathPosition.Relocate(bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), bot->GetOrientation());
+			m_dynamicDeathGraveyard = WorldLocation();
+			m_dynamicDeathRetryAt = now;
+		}
+
+		if (!DynamicWorldReviveDue(m_dynamicDeathSince, now) || now < m_dynamicDeathRetryAt)
+			return;
+
+		// Avoid retrying failed lookups or transfers on every map update.
+		bool const firstAttempt = m_dynamicDeathRetryAt == m_dynamicDeathSince;
+		m_dynamicDeathRetryAt = now + std::chrono::seconds(5);
+		WorldLocation const graveyard = bot->GetGraveyardTeleportLocation();
+		if (!MapManager::IsValidMapCoord(graveyard))
+        {
+            if (firstAttempt)
+                TC_LOG_WARN(LOG_FILTER_PLAYER, "WORLD_BOT_GRAVEYARD_MISSING guid=%u map=%u zone=%u area=%u team=%u",
+                    bot->GetGUIDLow(), bot->GetMapId(), bot->GetZoneId(), bot->GetAreaId(), bot->GetTeam());
+			return;
+        }
+
+		if (bot->isDying())
+			bot->KillPlayer();
+		if (!bot->GetCorpse())
+			if (Corpse* corpse = bot->CreateCorpse())
+				bot->GetMap()->AddToMap(corpse);
+
+		// Remember the destination before SafeTeleport can hand off to another map.
+		m_dynamicDeathGraveyard = graveyard;
+		if (!bot->SafeTeleport(graveyard))
+        {
+            m_dynamicDeathGraveyard = WorldLocation();
+            if (firstAttempt)
+                TC_LOG_WARN(LOG_FILTER_PLAYER, "WORLD_BOT_GRAVEYARD_TRANSFER_FAILED guid=%u zone=%u target_map=%u",
+                    bot->GetGUIDLow(), bot->GetZoneId(), graveyard.GetMapId());
+        }
+		return;
 	}
 
-	if (!DynamicWorldReviveDue(m_dynamicDeathSince, std::chrono::steady_clock::now()) ||
-		!bot->IsInWorld() || bot->IsBeingTeleported() || bot->IsChangeMap() ||
-		bot->GetMap() != GetMap())
-		return;
-
-	if (!MapManager::IsValidMapCoord(m_dynamicDeathMap, m_dynamicDeathX,
-		m_dynamicDeathY, m_dynamicDeathZ, m_dynamicDeathO))
-		return;
-	if (bot->isDying())
-		bot->KillPlayer();
-
-	// If core released the ghost, use its recorded corpse location. If it has not,
-	// create the corpse at the saved death spot before a possible near teleport.
-	if (!bot->GetCorpse())
-		if (Corpse* corpse = bot->CreateCorpse())
-			bot->GetMap()->AddToMap(corpse);
-
-	if (std::fabs(bot->GetPositionX() - m_dynamicDeathX) > 0.5f ||
-		std::fabs(bot->GetPositionY() - m_dynamicDeathY) > 0.5f ||
-		std::fabs(bot->GetPositionZ() - m_dynamicDeathZ) > 0.5f)
-	{
-		// Let ProcessNoWorld finish the near teleport before resurrecting.
-		bot->TeleportTo(m_dynamicDeathMap, m_dynamicDeathX, m_dynamicDeathY,
-			m_dynamicDeathZ, m_dynamicDeathO);
-		return;
-	}
-
+	// ProcessNoWorld has acknowledged the transfer and the bot is at the graveyard.
+    m_dynamicGraveyardExitGuid = bot->GetGUID();
+    m_dynamicGraveyardExitLocation = m_dynamicDeathGraveyard;
+    m_dynamicGraveyardExitInstance = bot->GetInstanceId();
+    m_dynamicGraveyardExitRetryAt = std::chrono::steady_clock::now();
+    m_dynamicGraveyardExitUntil = m_dynamicGraveyardExitRetryAt + std::chrono::seconds(8);
+    if (BotFieldAI* ai = dynamic_cast<BotFieldAI*>(bot->GetAI()))
+        ai->OnWorldGraveyardRevive();
 	bot->ResurrectPlayer(1.0f);
+    auto const revivedAt = FelsoriaResurrectionRecovery::Enabled() ?
+        FelsoriaResurrectionRecovery::Clock::now() : FelsoriaResurrectionRecovery::Time{};
+    uint32 const arrivedZone = bot->GetZoneId();
+    if (arrivedZone && (bot->GetMapId() != m_dynamicDeathMap || arrivedZone != m_dynamicDeathZone ||
+        bot->GetInstanceId() != m_dynamicDeathInstance))
+    {
+        // Keep this window separate from the combat protection at the graveyard.
+        auto& handoff = m_dynamicGraveyardHandoff;
+        handoff.guid = bot->GetGUID();
+        handoff.fromMap = m_dynamicDeathMap;
+        handoff.fromZone = m_dynamicDeathZone;
+        handoff.fromInstance = m_dynamicDeathInstance;
+        handoff.map = bot->GetMapId();
+        handoff.zone = arrivedZone;
+        handoff.instance = bot->GetInstanceId();
+        handoff.until = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+    }
 	bot->SpawnCorpseBones();
 	bot->SetHealth(bot->GetMaxHealth());
 	bot->SetPower(POWER_MANA, bot->GetMaxPower(POWER_MANA));
 	bot->SetSelection(ObjectGuid::Empty);
 	bot->DurabilityRepairAll(false, 1.0f, false);
 	bot->SaveToDB();
+    if (revivedAt != FelsoriaResurrectionRecovery::Time{} && bot->isAlive())
+        BeginResurrectionRecovery(*bot, revivedAt);
 	m_dynamicDeathGuid = ObjectGuid::Empty;
+}
+
+PlayerBotSession::ResurrectionReview::ResurrectionReview(Player const& bot, FelsoriaResurrectionRecovery::Time revived,
+    FelsoriaResurrectionRecovery::Settings const& cfg, bool campCycle)
+    : settings(cfg), monitor(revived, settings, FelsoriaResurrectionRecovery::ToPoint(bot), campCycle),
+      revivedAt(bot.GetPositionX(), bot.GetPositionY(), bot.GetPositionZ(), bot.GetOrientation()),
+      map(bot.GetMapId()), zone(bot.GetZoneId()), area(bot.GetAreaId()), instance(bot.GetInstanceId()),
+      phase(bot.GetPhaseMask()), phaseIds(bot.GetPhases()), lastXP(bot.GetUInt32Value(PLAYER_FIELD_XP)), camp(campCycle)
+{
+}
+
+bool PlayerBotSession::CanObserveResurrectionRecovery(Player& bot)
+{
+    BotFieldAI* ai = dynamic_cast<BotFieldAI*>(bot.GetAI());
+    if (!ai || !bot.IsAIEnabled || !bot.IsPlayerBot() || !bot.IsInWorld() || !bot.isAlive() ||
+        !bot.GetMap() || bot.GetMap() != GetMap() || !bot.IsSettingFinish() || !DynamicPlacementComplete() ||
+        WaitingForDynamicWorldPlacement() || isLogingOut() || bot.IsRemoveFromMap() ||
+        m_dynamicRetire.load() || m_dynamicDormantLogout.load() || m_dynamicManagedLogout ||
+        bot.GetGroup() || bot.GetOriginalGroup() || bot.GetGroupInvite() || m_dynamicPartySummonLeader.load() ||
+        bot.InBattleground() || bot.InArena() || bot.InBattlegroundQueue() || bot.isUsingLfg() ||
+        HasBGSchedule() || HasRdfReservation() || bot.GetMap()->IsRaid() ||
+        bot.GetScenarioId() || bot.isWatchingMovie() || bot.duel || bot.GetVehicleBase() || bot.GetTransport() ||
+        bot.isInFlight() || bot.m_mover != &bot || !bot.GetCharmerGUID().IsEmpty() ||
+        bot.IsTeleportPending() || bot.IsChangeMap() || ai->HasTeleport() || ai->ResurrectionRecoveryScriptOwned())
+        return false;
+
+    uint8 const requiredClass = PlayerBotMgr::GetDynamicAreaRequiredClass(bot.GetMapId(), bot.GetZoneId(), bot.GetAreaId());
+    if (bot.GetMap()->Instanceable() && requiredClass != bot.getClass())
+        return false;
+
+    return sPlayerBotMgr->IsResurrectionRecoveryLease(GetAccountId(), bot.GetGUIDLow()) &&
+        !sPlayerBotMgr->IsDynamicBotPartyProtected(&bot) && !sPlayerBotMgr->IsDynamicBotHumanActivityProtected(GetAccountId()) &&
+        !FelsoriaResurrectionRecovery::HasEscort(bot);
+}
+
+void PlayerBotSession::BeginResurrectionRecovery(Player& bot, FelsoriaResurrectionRecovery::Time revived)
+{
+    using namespace FelsoriaResurrectionRecovery;
+    if (m_resurrectionCharacter != bot.GetGUID())
+        ClearResurrectionRecovery();
+    auto const settings = GetSettings();
+    if (!settings->enabled || !CanObserveResurrectionRecovery(bot))
+        return;
+
+    m_resurrectionCharacter = bot.GetGUID();
+    bool const camp = m_dynamicDeathMap == bot.GetMapId() && m_dynamicDeathInstance == bot.GetInstanceId() &&
+        m_resurrectionCamp.Record(m_dynamicDeathSince, *settings, bot.GetMapId(), bot.GetInstanceId(),
+            ToPoint(m_dynamicDeathGraveyard), ToPoint(m_resurrectionDeathPosition));
+    if (revived < m_resurrectionCooldown)
+        return;
+
+    m_resurrectionReview.reset(new ResurrectionReview(bot, revived, *settings, camp));
+    m_resurrectionReview->deathMap = m_dynamicDeathMap;
+    m_resurrectionReview->deathZone = m_dynamicDeathZone;
+    if (settings->debug)
+        TC_LOG_INFO(LOG_FILTER_PLAYER,
+            "WORLD_BOT_RECOVERY_START bot=%s guid=%u death=%u/%u revive=%u/%u at=(%.2f,%.2f,%.2f) camp=%u",
+            bot.GetName(), bot.GetGUIDLow(), m_dynamicDeathMap, m_dynamicDeathZone, bot.GetMapId(), bot.GetZoneId(),
+            bot.GetPositionX(), bot.GetPositionY(), bot.GetPositionZ(), unsigned(camp));
+}
+
+void PlayerBotSession::ClearResurrectionRecovery()
+{
+    m_resurrectionReview.reset();
+    m_resurrectionCamp = {};
+    m_resurrectionCooldown = {};
+    m_resurrectionCharacter.Clear();
+}
+
+void PlayerBotSession::FinishResurrectionRecovery(Player const* bot, char const* reason)
+{
+    using namespace FelsoriaResurrectionRecovery;
+    if (m_resurrectionReview && m_resurrectionReview->settings.debug && bot)
+    {
+        auto const& monitor = m_resurrectionReview->monitor;
+        TC_LOG_INFO(LOG_FILTER_PLAYER,
+            "WORLD_BOT_RECOVERY_END bot=%s guid=%u result=%s elapsed=%u attempts=%u failed_windows=%u path=%u terrain_samples=%u",
+            bot->GetName(), bot->GetGUIDLow(), reason, unsigned(std::chrono::duration_cast<Seconds>(Clock::now() - monitor.started).count()),
+            monitor.attempts, monitor.failureWindows, monitor.lastPathReason, monitor.terrainSamples);
+    }
+    m_resurrectionReview.reset();
+}
+
+void PlayerBotSession::RecordResurrectionPathFailure(uint32 reason)
+{
+    if (m_resurrectionReview)
+        m_resurrectionReview->monitor.RecordFailure(FelsoriaResurrectionRecovery::Clock::now(),
+            m_resurrectionReview->settings, reason);
+}
+
+void PlayerBotSession::UpdateResurrectionRecovery()
+{
+    using namespace FelsoriaResurrectionRecovery;
+    Player* bot = GetPlayer();
+    auto& review = *m_resurrectionReview;
+    if (!Enabled() || !bot || !bot->isAlive() || bot->GetGUID() != m_resurrectionCharacter ||
+        !bot->IsInWorld() || bot->GetMapId() != review.map || bot->GetInstanceId() != review.instance ||
+        bot->IsTeleportPending() || bot->IsChangeMap() || bot->IsRemoveFromMap() || bot->GetGroup() ||
+        bot->InBattleground() || bot->InArena() || m_dynamicRetire.load() || isLogingOut())
+    {
+        FinishResurrectionRecovery(bot, "state_changed");
+        return;
+    }
+
+    auto const now = Clock::now();
+    bool const combat = bot->isInCombat() || !bot->getAttackers()->empty();
+    if (combat)
+        review.lastCombat = now;
+    if (!review.monitor.Due(now))
+        return;
+
+    if (!CanObserveResurrectionRecovery(*bot) || bot->GetPhaseMask() != review.phase || bot->GetPhases() != review.phaseIds)
+    {
+        FinishResurrectionRecovery(bot, "ineligible");
+        return;
+    }
+
+    auto* ai = static_cast<BotFieldAI*>(bot->GetAI());
+    auto const safeToMove = [&]
+    {
+        Unit const* selected = bot->GetSelectedUnit();
+        return !bot->isInCombat() && bot->getAttackers()->empty() &&
+            (!selected || !selected->ToPlayer() || !selected->isAlive()) &&
+            (review.lastCombat == Time{} || Clock::now() - review.lastCombat >= Seconds(15)) &&
+            !bot->HasUnitState(UNIT_STATE_CASTING | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED |
+                UNIT_STATE_FLEEING | UNIT_STATE_ROOT | UNIT_STATE_JUMPING) &&
+            !bot->IsFlying() &&
+            !bot->HasUnitMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR) &&
+            !ai->ResurrectionRecoveryResting();
+    };
+
+    if (!safeToMove())
+    {
+        if (review.settings.debug && !review.deferred && now - review.monitor.started >= Seconds(review.settings.timeout))
+            TC_LOG_INFO(LOG_FILTER_PLAYER, "WORLD_BOT_RECOVERY_DEFER bot=%s guid=%u reason=combat_or_activity",
+                bot->GetName(), bot->GetGUIDLow());
+        review.deferred = true;
+        review.monitor.Deferred(now, review.settings);
+        return;
+    }
+    review.deferred = false;
+
+    Position const current(bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), bot->GetOrientation());
+    uint32 const xp = bot->GetUInt32Value(PLAYER_FIELD_XP);
+    bool const earnedXP = xp > review.lastXP;
+    review.lastXP = xp;
+    bool const wet = bot->IsInWater() || bot->HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING);
+    // Evaluate terrain only for a repeatedly confined bot, after the grace
+    // period. Normal swim crossings and elevations change while being observed.
+    bool unsafeTerrain = false;
+    if (now - review.monitor.started >= Seconds(review.settings.timeout - 25) &&
+        review.monitor.IsLocal(ToPoint(current), 12.0f))
+    {
+        float floor = 0.0f;
+        unsafeTerrain = wet || !Ground(*bot, current, floor) ||
+            std::abs(floor - current.GetPositionZ()) > 1.75f;
+    }
+    Decision const decision = review.monitor.Sample(now, review.settings, ToPoint(current),
+        ai->ResurrectionRecoveryIntent(), unsafeTerrain, earnedXP);
+    if (decision == Decision::Wait)
+        return;
+    if (decision == Decision::Resume || decision == Decision::Cancel)
+    {
+        FinishResurrectionRecovery(bot, decision == Decision::Resume ? "normal_activity" : "no_confirmed_stall_or_exhausted");
+        return;
+    }
+    if (!TakeSearchSlot(review.map, review.instance, review.camp))
+        return;
+
+    review.monitor.Attempt(now);
+    if (decision == Decision::Probe)
+    {
+        Position goal;
+        uint8 const probe = BotWorldTravel::FindRecoveryRoute(*bot, bot->GetZoneId(), current, review.revivedAt, goal, true);
+        if (probe != 1)
+        {
+            if (review.settings.debug)
+                TC_LOG_INFO(LOG_FILTER_PLAYER, "WORLD_BOT_RECOVERY_ATTEMPT bot=%s guid=%u round=%u result=%s",
+                    bot->GetName(), bot->GetGUIDLow(), review.monitor.attempts,
+                    probe == 2 ? "escape_route_available" : "insufficient_loaded_escape_probes");
+            return;
+        }
+    }
+
+    auto const limit = Clock::now() + std::chrono::milliseconds(6);
+    uint32 const preferredZone = review.deathMap == review.map ? review.deathZone : 0;
+    auto candidates = sPlayerBotMgr->ResurrectionRecoveryCandidates(*bot, preferredZone, review.settings);
+    unsigned routes = 0;
+    unsigned terrainRejected = 0, routeRejected = 0, visibleRejected = 0, leaseRejected = 0;
+    for (auto& candidate : candidates)
+    {
+        if (Clock::now() >= limit || routes >= 3)
+            break;
+        auto& pos = candidate.position;
+        Point const point = ToPoint(pos);
+        float floor = 0.0f;
+        if (point.DistanceSq(review.monitor.grave) < 55.0f * 55.0f ||
+            review.monitor.IsVisited(point, 48.0f) || NearGraveyard(review.map, pos) || !Ground(*bot, pos, floor) ||
+            bot->GetMap()->GetZoneId(point.x, point.y, floor) != candidate.zone)
+        {
+            ++terrainRejected;
+            continue;
+        }
+        pos.Relocate(point.x, point.y, floor, pos.GetOrientation());
+        candidate.area = bot->GetMap()->GetAreaId(point.x, point.y, floor);
+        if (NearHuman(*bot, candidate, review.settings.avoidPlayers, true))
+        {
+            ++visibleRejected;
+            continue;
+        }
+        ++routes;
+        if (BotWorldTravel::FindRecoveryRoute(*bot, candidate.zone, pos, current, candidate.objective, false) != 2)
+        {
+            ++routeRejected;
+            continue;
+        }
+        if (!CanObserveResurrectionRecovery(*bot) || !safeToMove() ||
+            bot->GetPhaseMask() != review.phase || bot->GetPhases() != review.phaseIds)
+        {
+            FinishResurrectionRecovery(bot, "changed_before_dispatch");
+            return;
+        }
+        if (!sPlayerBotMgr->ReserveResurrectionRecovery(*bot, candidate))
+        {
+            ++leaseRejected;
+            continue;
+        }
+        if (m_dynamicRetire.load() || bot->IsTeleportPending() || !safeToMove())
+        {
+            sPlayerBotMgr->CancelResurrectionRecovery(GetAccountId());
+            FinishResurrectionRecovery(bot, "changed_after_reservation");
+            return;
+        }
+
+        bool const dispatched = bot->SafeTeleport(candidate.map, &pos, TELE_TO_NOT_LEAVE_COMBAT);
+        if (dispatched && bot->IsBeingTeleportedNear())
+            ProcessNoWorld(0);
+        bool const arrived = dispatched && bot->IsInWorld() && !bot->IsTeleportPending() &&
+            bot->GetMapId() == candidate.map && bot->GetInstanceId() == candidate.instance &&
+            bot->GetZoneId() == candidate.zone && bot->GetExactDistSq(&pos) <= 4.0f;
+        bool committed = false, restoredAI = false;
+        if (arrived)
+        {
+            m_resurrectionCooldown = Clock::now() + Seconds(review.settings.cooldown);
+            committed = sPlayerBotMgr->CompleteResurrectionRecovery(*bot, candidate);
+            if (committed)
+            {
+                m_dynamicGraveyardHandoff = DynamicGraveyardHandoff{};
+                m_dynamicGraveyardExitGuid.Clear();
+                if (CanObserveResurrectionRecovery(*bot) && safeToMove())
+                {
+                    bot->GetMotionMaster()->Clear();
+                    static_cast<BotFieldAI*>(bot->GetAI())->OnResurrectionRecoveryArrival(candidate.objective);
+                    restoredAI = true;
+                }
+            }
+        }
+        else
+            sPlayerBotMgr->CancelResurrectionRecovery(GetAccountId());
+        if (review.settings.debug)
+            TC_LOG_INFO(LOG_FILTER_PLAYER,
+                "WORLD_BOT_RECOVERY_LANDING bot=%s guid=%u round=%u target=%u/%u at=(%.2f,%.2f,%.2f) dispatch=%u ack=%u lease=%u ai=%u",
+                bot->GetName(), bot->GetGUIDLow(), review.monitor.attempts, candidate.map, candidate.zone,
+                pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(), unsigned(dispatched), unsigned(arrived),
+                unsigned(committed), unsigned(restoredAI));
+        FinishResurrectionRecovery(bot, committed ? "relocated" : "teleport_or_lease_failed");
+        return;
+    }
+
+    if (review.settings.debug)
+        TC_LOG_INFO(LOG_FILTER_PLAYER,
+            "WORLD_BOT_RECOVERY_ATTEMPT bot=%s guid=%u round=%u result=no_safe_position candidates=%u terrain=%u route=%u player=%u lease=%u",
+            bot->GetName(), bot->GetGUIDLow(), review.monitor.attempts, unsigned(candidates.size()), terrainRejected,
+            routeRejected, visibleRejected, leaseRejected);
 }
 
 void PlayerBotSession::PushScheduleToQueue(BotGlobleSchedule& schedule)

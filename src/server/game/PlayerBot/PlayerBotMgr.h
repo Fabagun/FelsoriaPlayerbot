@@ -3,6 +3,7 @@
 #define __PLAYERBOTMGR_H__
 
 #include "FelsoriaDynamicLifecycle.h"
+#include "FelsoriaResurrectionRecovery.h"
 #include "FelsoriaDynamicPartyRegistry.h"
 //#include <chrono>
 
@@ -339,6 +340,12 @@ public:
 	static bool IsDynamicRaceAllowedAt(uint32 map, uint32 zone, uint32 area, uint8 race, uint8 team);
 	uint32 GetDynamicBotTargetLevel(uint32 accountId) const;
 	void PublishDynamicSnapshot(WorldSession* session);
+    bool IsResurrectionRecoveryLease(uint32 account, uint32 guid) const;
+    std::vector<FelsoriaResurrectionRecovery::Destination> ResurrectionRecoveryCandidates(
+        Player const& bot, uint32 preferredZone, FelsoriaResurrectionRecovery::Settings const& settings) const;
+    bool ReserveResurrectionRecovery(Player const& bot, FelsoriaResurrectionRecovery::Destination const& destination);
+    bool CompleteResurrectionRecovery(Player const& bot, FelsoriaResurrectionRecovery::Destination const& destination);
+    void CancelResurrectionRecovery(uint32 account);
 	bool IsPreservedDynamicAccount(uint32 accountId) const;
 	void OnDynamicBotCreateFailed(uint32 accountId, uint64 operation = 0, bool cancelled = false);
     void OnDynamicBotSaveQueued(uint32 accountId, uint64 operation, FelsoriaDynamicLifecycle::Receipt receipt);
@@ -563,6 +570,8 @@ private:
 		bool lfgQueue = false;
 		bool busy = false;
 		bool ready = false;
+        bool graveyardRecovery = false;
+        uint32 graveyardFromMap = 0, graveyardFromZone = 0, graveyardFromInstance = 0;
         bool preparationFailed = false; // Published on the owning session thread.
 		bool placementValid = false;
 		uint32 lastPlacementWarning = 0;
@@ -571,6 +580,22 @@ private:
 		float placementX = 0.0f, placementY = 0.0f, placementZ = 0.0f, placementO = 0.0f;
 	};
 	std::map<uint32, DynamicSnapshot> m_dynamicSnapshots;
+    struct ResurrectionReservation
+    {
+        FelsoriaResurrectionRecovery::Destination destination;
+        FelsoriaResurrectionRecovery::Time until;
+        uint32 guid;
+        uint64 operation;
+        uint8 team;
+    };
+    std::map<uint32, ResurrectionReservation> m_resurrectionReservations;
+    DynamicLease const* ResurrectionLease(uint32 account, uint32 guid) const;
+    static bool SameFieldPopulation(DynamicSnapshot const& a, DynamicSnapshot const& b);
+    bool IsFieldPopulationObserver(DynamicSnapshot const& human, uint32 now) const;
+    bool RecoveryObserverMatches(DynamicSnapshot const& observer, DynamicLease const& lease, Player const& bot) const;
+    bool RecoverySiteAvailable(uint32 account, DynamicLease const& lease,
+        FelsoriaResurrectionRecovery::Destination const& destination) const;
+    uint32 ReservedRecoverySlots(DynamicSnapshot const& human, int team = -1) const;
     struct DynamicPerfContext
     {
         uint32 startedAt = 0;

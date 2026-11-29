@@ -113,6 +113,7 @@ void BotFieldAI::UpdateAI(uint32 diff)
 		return;
 	m_UpdateTick = BOTAI_UPDATE_TICK;
     FelsoriaDynamicMetrics::Scope diagnosticAI(FelsoriaDynamicMetrics::FieldAIWork);
+    m_RecoveryMaintenance = false;
 
 	m_WorldTravel.Observe(me->isInCombat() || !me->isAlive() ||
 		me->HasUnitState(UNIT_STATE_CASTING) || me->GetSelectedUnit() != NULL);
@@ -181,12 +182,16 @@ void BotFieldAI::UpdateAI(uint32 diff)
             (me->GetSelectedUnit() && me->GetSelectedUnit()->ToPlayer());
 		if (!combatPriority && !m_CruxMovement.HasCruxMovement() && NonCombatProcess())
 		{
+			m_RecoveryMaintenance = true;
 			m_WorldTravel.Observe(true);
 			return;
 		}
 
-		if (!combatPriority && ProcessNormalSpell())
-			return;
+        if (!combatPriority && ProcessNormalSpell())
+        {
+            m_RecoveryMaintenance = true;
+            return;
+        }
 		m_Movement->SyncPosition(me->GetPosition());
         if (!m_CruxMovement.HasCruxMovement() && ProcessLegionPvp(me->GetSelectedUnit())) return;
 		if (TryUpMount())
@@ -239,6 +244,40 @@ void BotFieldAI::UpdateAI(uint32 diff)
 		me->SetSelection(ObjectGuid::Empty);
 		m_Revive.UpdateRevive(BOTAI_UPDATE_TICK, m_Teleporting);
 	}
+}
+
+void BotFieldAI::OnWorldGraveyardRevive()
+{
+    m_LastWorldAttacker.Clear();
+    m_WorldProgressTarget.Clear();
+    m_IDLE.Clear();
+    m_CruxMovement.ClearMovement();
+    m_Movement->ClearMovement();
+    m_UseFood.ClearFoodState();
+    m_WorldTravel.ReplanFromCurrentPosition();
+}
+
+FelsoriaResurrectionRecovery::Intent BotFieldAI::ResurrectionRecoveryIntent()
+{
+    using namespace FelsoriaResurrectionRecovery;
+    Unit const* target = me->GetSelectedUnit();
+    if (target && target->isAlive() && target->IsInWorld() && target->GetMap() == me->GetMap() &&
+        me->InSamePhase(target) && me->InSamePhaseId(target) && me->IsValidAttackTarget(target))
+        return {ToPoint(*target), target->GetGUID().GetCounter(), Activity::Pursuit};
+    return m_WorldTravel.RecoveryIntent();
+}
+
+void BotFieldAI::OnResurrectionRecoveryArrival(Position const& objective)
+{
+    me->SetSelection(ObjectGuid::Empty);
+    m_LastWorldAttacker.Clear();
+    m_WorldProgressTarget.Clear();
+    m_WorldBlockedTarget.Clear();
+    m_WorldProgressTime = m_WorldBlockedUntil = 0;
+    m_IDLE.Clear();
+    m_CruxMovement.ClearMovement();
+    m_Movement->ClearMovement();
+    m_WorldTravel.StartRecoveryLeg(objective);
 }
 
 void BotFieldAI::ResetBotAI()
@@ -1556,6 +1595,8 @@ Unit* BotFieldAI::GetBotAIValidSelectedUnit()
         }
         else if (uint32(now-m_WorldProgressTime)>=10000)
         {
+            if (auto* session = dynamic_cast<PlayerBotSession*>(me->GetSession()))
+                session->RecordResurrectionPathFailure(0x200);
             m_WorldBlockedTarget=pTarget->GetGUID();m_WorldBlockedUntil=now+15000;
             isValid=false;
         }

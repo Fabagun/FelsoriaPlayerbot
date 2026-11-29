@@ -298,14 +298,33 @@ struct WorldSpawnAnchor
     std::set<uint32> phaseIds;
 };
 
+using SpawnAnchorCache = std::map<std::pair<uint32, uint32>, std::vector<WorldSpawnAnchor>>;
+SpawnAnchorCache& WorldSpawnAnchors()
+{
+    static SpawnAnchorCache cache;
+    return cache;
+}
+
+bool SpawnAnchorMatchesPhase(WorldSpawnAnchor const& anchor, uint32 phase, std::set<uint32> const& phases)
+{
+    return (anchor.phaseMask & phase) && (anchor.phaseIds.empty() ||
+        std::any_of(anchor.phaseIds.begin(), anchor.phaseIds.end(), [&](uint32 id) { return phases.count(id) != 0; }));
+}
+
+Position SampleSpawnAnchor(WorldSpawnAnchor const& anchor)
+{
+    float const angle = frand(0.0f, 6.2831853f);
+    float const radius = frand(0.0f, 24.0f);
+    return Position(anchor.x + radius * std::cos(angle), anchor.y + radius * std::sin(angle), anchor.z, anchor.o);
+}
+
 std::vector<WorldSpawnAnchor> const& ZoneSpawnAnchors(uint32 map, uint32 zone)
 {
-    using Key = std::pair<uint32, uint32>;
-    static std::map<Key, std::vector<WorldSpawnAnchor>> cache;
+    auto& cache = WorldSpawnAnchors();
     static std::vector<WorldSpawnAnchor> empty;
     if (!zone)
         return empty;
-    Key const key(map, zone);
+    auto const key = std::make_pair(map, zone);
     auto found = cache.find(key);
     if (found != cache.end())
         return found->second;
@@ -1531,6 +1550,297 @@ void PlayerBotMgr::OnDynamicBotQueueFailed(uint32 accountId)
     }
 }
 
+PlayerBotMgr::DynamicLease const* PlayerBotMgr::ResurrectionLease(uint32 account, uint32 guid) const
+{
+    auto const entry = m_dynamicLeases.find(account);
+    if (entry == m_dynamicLeases.end())
+        return nullptr;
+    DynamicLease const& lease = entry->second;
+    return guid && lease.guid == guid && lease.purpose == 1 && lease.placed && !lease.retiring &&
+        !lease.creating && !lease.cached && !lease.discard && !lease.quarantined ? &lease : nullptr;
+}
+
+bool PlayerBotMgr::IsResurrectionRecoveryLease(uint32 account, uint32 guid) const
+{
+    std::lock_guard<std::mutex> lock(m_dynamicLock);
+    return ResurrectionLease(account, guid) != nullptr;
+}
+
+bool PlayerBotMgr::SameFieldPopulation(DynamicSnapshot const& a, DynamicSnapshot const& b)
+{
+    return a.map == b.map && a.zone == b.zone && a.instance == b.instance &&
+        a.phase == b.phase && a.phaseIds == b.phaseIds && a.level == b.level &&
+        SameAlliedPopulationArea(a.map, a.zone, a.area, b.area) &&
+        GetDynamicAreaRequiredClass(a.map, a.zone, a.area) == GetDynamicAreaRequiredClass(b.map, b.zone, b.area);
+}
+
+bool PlayerBotMgr::IsFieldPopulationObserver(DynamicSnapshot const& human, uint32 now) const
+{
+    if (human.bot || !human.ready || human.battleground || now - human.updated >= 5000 ||
+        (human.dungeon && !AlliedDedicatedStarterRace(human.map) &&
+            !GetDynamicAreaRequiredClass(human.map, human.zone, human.area)))
+        return false;
+    auto const zone = m_dynamicHumanZone.find(human.account);
+    return zone != m_dynamicHumanZone.end() && zone->second.first == human.zone &&
+        now - zone->second.second >= 2000;
+}
+
+bool PlayerBotMgr::RecoveryObserverMatches(DynamicSnapshot const& observer, DynamicLease const& lease, Player const& bot) const
+{
+    uint32 const now = getMSTime();
+    if (!(IsFieldPopulationObserver(observer, now) &&
+        observer.map == bot.GetMapId() && observer.instance == bot.GetInstanceId() &&
+        observer.phase == bot.GetPhaseMask() && observer.phaseIds == bot.GetPhases() &&
+        std::abs(int32(observer.level) - int32(lease.targetLevel)) <= 3 &&
+        std::abs(int32(observer.level) - int32(bot.getLevel())) <= 3 &&
+        (observer.level != 110 || (lease.targetLevel == 110 && bot.getLevel() == 110))))
+        return false;
+    // World::Update uses the first representative of a shared population, in
+    // account order. A secondary observer cannot own an ambient world slot.
+    for (auto const& entry : m_dynamicSnapshots)
+    {
+        if (entry.first >= observer.account)
+            break;
+        if (IsFieldPopulationObserver(entry.second, now) && SameFieldPopulation(entry.second, observer))
+            return false;
+    }
+    return true;
+}
+
+uint32 PlayerBotMgr::ReservedRecoverySlots(DynamicSnapshot const& human, int team) const
+{
+    if (m_resurrectionReservations.empty())
+        return 0;
+    auto const now = FelsoriaResurrectionRecovery::Clock::now();
+    uint32 count = 0;
+    for (auto const& entry : m_resurrectionReservations)
+    {
+        auto const& reservation = entry.second;
+        auto const& dest = reservation.destination;
+        DynamicLease const* lease = ResurrectionLease(entry.first, reservation.guid);
+        if (lease && lease->operation == reservation.operation && now < reservation.until &&
+            dest.observer == human.guid && dest.map == human.map && dest.zone == human.zone &&
+            dest.instance == human.instance && (team < 0 || team == reservation.team) &&
+            (lease->humanGuid != dest.observer || lease->targetZone != dest.zone || lease->targetInstance != dest.instance))
+            ++count;
+    }
+    return count;
+}
+
+std::vector<FelsoriaResurrectionRecovery::Destination> PlayerBotMgr::ResurrectionRecoveryCandidates(
+    Player const& bot, uint32 preferredZone, FelsoriaResurrectionRecovery::Settings const& settings) const
+{
+    using namespace FelsoriaResurrectionRecovery;
+    std::vector<Destination> result;
+    std::lock_guard<std::mutex> lock(m_dynamicLock);
+    DynamicLease const* lease = ResurrectionLease(bot.GetSession()->GetAccountId(), bot.GetGUIDLow());
+    if (!lease || lease->targetMap != bot.GetMapId() || lease->targetInstance != bot.GetInstanceId())
+        return result;
+
+    std::vector<DynamicSnapshot const*> observers;
+    for (auto const& entry : m_dynamicSnapshots)
+    {
+        DynamicSnapshot const& human = entry.second;
+        if (RecoveryObserverMatches(human, *lease, bot) &&
+            GetDynamicAreaRequiredClass(human.map, human.zone, human.area) ==
+                GetDynamicAreaRequiredClass(lease->targetMap, lease->targetZone, lease->targetArea))
+            observers.push_back(&human);
+    }
+    // Rotate otherwise equal entries so different attempt rounds explore other zones.
+    if (observers.size() > 1)
+        std::rotate(observers.begin(), observers.begin() + urand(0, uint32(observers.size() - 1)), observers.end());
+    auto const priority = [&](DynamicSnapshot const* human)
+    {
+        return (settings.preferSameZone && human->zone == preferredZone ? 2 : 0) +
+            (human->guid == lease->humanGuid ? 1 : 0);
+    };
+    std::stable_sort(observers.begin(), observers.end(), [&](DynamicSnapshot const* a, DynamicSnapshot const* b)
+        { return priority(a) > priority(b); });
+    auto const& cache = WorldSpawnAnchors();
+    for (DynamicSnapshot const* human : observers)
+    {
+        if (result.size() >= 24)
+            break;
+        auto const found = cache.find({human->map, human->zone});
+        if (found == cache.end() || found->second.empty())
+            continue;
+        auto const& anchors = found->second;
+        unsigned const first = urand(0, uint32(anchors.size() - 1));
+        unsigned const stride = urand(1, 29);
+        unsigned added = 0;
+        for (unsigned n = 0; n < 36 && added < 8 && result.size() < 24; ++n)
+        {
+            WorldSpawnAnchor const& anchor = anchors[(first + n * stride) % anchors.size()];
+            if (!SpawnAnchorMatchesPhase(anchor, human->phase, human->phaseIds) ||
+                (anchor.area && ClassHallForArea(human->map, human->zone, anchor.area) !=
+                    ClassHallForArea(human->map, human->zone, human->area)))
+                continue;
+            Destination dest;
+            dest.position = SampleSpawnAnchor(anchor);
+            dest.map = human->map;
+            dest.zone = human->zone;
+            dest.area = anchor.area;
+            dest.instance = human->instance;
+            dest.observer = human->guid;
+            result.push_back(dest);
+            ++added;
+        }
+    }
+    return result;
+}
+
+bool PlayerBotMgr::RecoverySiteAvailable(uint32 account, DynamicLease const& lease,
+    FelsoriaResurrectionRecovery::Destination const& dest) const
+{
+    using namespace FelsoriaResurrectionRecovery;
+    auto const now = Clock::now();
+    float const x = dest.position.GetPositionX(), y = dest.position.GetPositionY();
+    for (auto const& item : m_dynamicSnapshots)
+    {
+        DynamicSnapshot const& bot = item.second;
+        if (item.first != account && bot.bot && bot.ready && getMSTime() - bot.updated < 5000 &&
+            SameSpawnNeighborhood(dest.map, dest.instance, x, y, bot.map, bot.instance, bot.x, bot.y))
+            return false;
+    }
+
+    uint32 const zoneLimit = uint32(std::max(0, sConfigMgr->GetIntDefault("LegionForge.DynamicBots.WorldLimit", 50)));
+    uint32 count = 0, teamCount = 0;
+    for (auto const& item : m_dynamicLeases)
+    {
+        DynamicLease const& other = item.second;
+        if (item.first == account || other.purpose != 1 || other.retiring)
+            continue;
+        if (SameSpawnNeighborhood(dest.map, dest.instance, x, y,
+                other.targetMap, other.targetInstance, other.x, other.y))
+            return false;
+        if (other.humanGuid == dest.observer && other.targetMap == dest.map && other.targetZone == dest.zone &&
+            other.targetInstance == dest.instance)
+        {
+            ++count;
+            if (other.team == lease.team)
+                ++teamCount;
+        }
+    }
+    for (auto const& item : m_resurrectionReservations)
+    {
+        auto const& other = item.second;
+        DynamicLease const* reservedLease = ResurrectionLease(item.first, other.guid);
+        if (item.first == account || now >= other.until || !reservedLease || reservedLease->operation != other.operation)
+            continue;
+        if (SameSpawnNeighborhood(dest.map, dest.instance, x, y, other.destination.map, other.destination.instance,
+                other.destination.position.GetPositionX(), other.destination.position.GetPositionY()))
+            return false;
+        if (other.destination.observer == dest.observer && other.destination.map == dest.map &&
+            other.destination.zone == dest.zone && other.destination.instance == dest.instance &&
+            (reservedLease->humanGuid != dest.observer || reservedLease->targetZone != dest.zone))
+        {
+            ++count;
+            if (other.team == lease.team)
+                ++teamCount;
+        }
+    }
+
+    AreaTableEntry const* area = sAreaTableStore.LookupEntry(dest.zone);
+    auto const territory = area ? area->FactionGroupMask : 0;
+    int forcedTeam = -1;
+    if (uint8 race = AlliedDedicatedStarterRace(dest.map))
+        forcedTeam = int(PlayerBotRaceTeam(race));
+    if (IsNightborneStartingHub(dest.map, dest.zone, dest.area))
+        forcedTeam = TEAM_HORDE;
+    auto const target = FelsoriaDynamicPartyPolicy::TargetsFor(zoneLimit,
+        territory == FACTION_MASK_ALLIANCE, territory == FACTION_MASK_HORDE, forcedTeam);
+    uint32 const teamLimit = lease.team == TEAM_ALLIANCE ? target.alliance : target.horde;
+    return zoneLimit && teamLimit && count < zoneLimit && teamCount < teamLimit;
+}
+
+bool PlayerBotMgr::ReserveResurrectionRecovery(Player const& bot, FelsoriaResurrectionRecovery::Destination const& dest)
+{
+    using namespace FelsoriaResurrectionRecovery;
+    uint32 const account = bot.GetSession()->GetAccountId();
+    std::lock_guard<std::mutex> lock(m_dynamicLock);
+    DynamicLease const* lease = ResurrectionLease(account, bot.GetGUIDLow());
+    if (!lease || lease->team != uint8(bot.GetTeamId()) || lease->targetMap != dest.map ||
+        lease->targetInstance != dest.instance || bot.GetMapId() != dest.map || bot.GetInstanceId() != dest.instance)
+        return false;
+
+    auto const observer = std::find_if(m_dynamicSnapshots.begin(), m_dynamicSnapshots.end(),
+        [&](decltype(m_dynamicSnapshots)::value_type const& item)
+        {
+            auto const& human = item.second;
+            return human.guid == dest.observer && human.zone == dest.zone && RecoveryObserverMatches(human, *lease, bot);
+        });
+    if (observer == m_dynamicSnapshots.end())
+        return false;
+    uint32 const area = observer->second.area;
+    uint8 const required = GetDynamicAreaRequiredClass(dest.map, dest.zone, dest.area);
+    if (!dest.area || (required && required != bot.getClass()) ||
+        required != GetDynamicAreaRequiredClass(dest.map, dest.zone, area) ||
+        required != GetDynamicAreaRequiredClass(lease->targetMap, lease->targetZone, lease->targetArea) ||
+        ClassHallForArea(dest.map, dest.zone, dest.area) != ClassHallForArea(dest.map, dest.zone, area) ||
+        !SameAlliedPopulationArea(dest.map, dest.zone, dest.area, area) ||
+        !IsDynamicRaceAllowedAt(dest.map, dest.zone, dest.area, bot.getRace(), lease->team) ||
+        !RecoverySiteAvailable(account, *lease, dest))
+        return false;
+    m_resurrectionReservations[account] = {dest, Clock::now() + Seconds(4), lease->guid, lease->operation, lease->team};
+    return true;
+}
+
+bool PlayerBotMgr::CompleteResurrectionRecovery(Player const& bot, FelsoriaResurrectionRecovery::Destination const& dest)
+{
+    uint32 const account = bot.GetSession()->GetAccountId();
+    std::lock_guard<std::mutex> lock(m_dynamicLock);
+    auto const found = m_resurrectionReservations.find(account);
+    if (found == m_resurrectionReservations.end())
+        return false;
+    auto const reservation = found->second;
+    m_resurrectionReservations.erase(found);
+    DynamicLease const* current = ResurrectionLease(account, bot.GetGUIDLow());
+    if (!current || reservation.guid != current->guid || reservation.operation != current->operation ||
+        FelsoriaResurrectionRecovery::Clock::now() >= reservation.until ||
+        bot.GetMapId() != dest.map || bot.GetInstanceId() != dest.instance || bot.GetZoneId() != dest.zone ||
+        bot.GetAreaId() != dest.area || bot.GetExactDistSq(&reservation.destination.position) > 4.0f)
+        return false;
+
+    auto const owner = std::find_if(m_dynamicSnapshots.begin(), m_dynamicSnapshots.end(),
+        [&](decltype(m_dynamicSnapshots)::value_type const& item)
+        {
+            auto const& human = item.second;
+            return human.guid == dest.observer && human.zone == dest.zone && RecoveryObserverMatches(human, *current, bot);
+        });
+    if (owner == m_dynamicSnapshots.end())
+        return false;
+    DynamicLease& lease = m_dynamicLeases.find(account)->second;
+    lease.humanGuid = dest.observer;
+    lease.targetZone = bot.GetZoneId();
+    lease.targetArea = bot.GetAreaId();
+    lease.phase = bot.GetPhaseMask();
+    lease.phaseIds = bot.GetPhases();
+    lease.x = bot.GetPositionX(); lease.y = bot.GetPositionY(); lease.z = bot.GetPositionZ(); lease.o = bot.GetOrientation();
+    auto const snapshot = m_dynamicSnapshots.find(account);
+    if (snapshot != m_dynamicSnapshots.end() && snapshot->second.guid == lease.guid)
+    {
+        DynamicSnapshot& arrived = snapshot->second;
+        arrived.zone = lease.targetZone;
+        arrived.area = lease.targetArea;
+        arrived.phase = lease.phase;
+        arrived.phaseIds = lease.phaseIds;
+        arrived.x = lease.x; arrived.y = lease.y; arrived.z = lease.z; arrived.o = lease.o;
+        arrived.graveyardRecovery = false;
+        arrived.graveyardFromZone = 0;
+        arrived.graveyardFromMap = 0;
+        arrived.graveyardFromInstance = 0;
+        arrived.ready = true;
+        arrived.updated = getMSTime();
+    }
+    return true;
+}
+
+void PlayerBotMgr::CancelResurrectionRecovery(uint32 account)
+{
+    std::lock_guard<std::mutex> lock(m_dynamicLock);
+    m_resurrectionReservations.erase(account);
+}
+
 void PlayerBotMgr::PublishDynamicSnapshot(WorldSession* session)
 {
     if (!session)
@@ -1580,6 +1890,12 @@ void PlayerBotMgr::PublishDynamicSnapshot(WorldSession* session)
     snapshot.race = player->getRace();
     snapshot.team = uint8(player->GetTeamId());
     snapshot.bot = session->IsBotSession();
+    PlayerBotSession const* botSession = snapshot.bot ? dynamic_cast<PlayerBotSession const*>(session) : nullptr;
+    snapshot.graveyardRecovery = botSession && botSession->HasDynamicGraveyardRecovery(player);
+    snapshot.graveyardFromZone = 0;
+    if (botSession)
+        botSession->GetDynamicGraveyardOrigin(player, snapshot.graveyardFromMap,
+            snapshot.graveyardFromZone, snapshot.graveyardFromInstance);
     snapshot.dungeon = player->GetMap() && player->GetMap()->IsDungeon();
     snapshot.battleground = player->InBattleground() || player->InArena();
     snapshot.bgQueue = player->InBattlegroundQueue();
@@ -1697,10 +2013,7 @@ void PlayerBotMgr::PublishDynamicSnapshot(WorldSession* session)
             {
                 if (attempt && uint32(getMSTime() - searchStarted) >= searchBudget) break;
                 WorldSpawnAnchor const& anchor = anchors[order[attempt % order.size()]];
-                if (!(anchor.phaseMask & snapshot.phase))
-                    continue;
-                if (!anchor.phaseIds.empty() && std::none_of(anchor.phaseIds.begin(), anchor.phaseIds.end(),
-                        [&](uint32 id) { return snapshot.phaseIds.count(id) != 0; }))
+                if (!SpawnAnchorMatchesPhase(anchor, snapshot.phase, snapshot.phaseIds))
                     continue;
                 // Filter by authored hall region before loading a remote grid.
                 // Live area checks below remain authoritative.
@@ -1708,13 +2021,8 @@ void PlayerBotMgr::PublishDynamicSnapshot(WorldSession* session)
                     continue;
                 if (++terrainChecks > 24)
                     break;
-                float const angle = frand(0.0f, 6.2831853f);
-                // Several walkable positions per anchor: the old 3 m ring with
-                // 12 m exclusion permitted only one bot per usable anchor.
-                float const radius = frand(0.0f, 24.0f);
-                float const x = anchor.x + radius * std::cos(angle);
-                float const y = anchor.y + radius * std::sin(angle);
-                float const z = anchor.z;
+                Position const sample = SampleSpawnAnchor(anchor);
+                float const x = sample.GetPositionX(), y = sample.GetPositionY(), z = sample.GetPositionZ();
                 // The authored area may be stale. Resolve the live zone and area
                 // against the current map, phase and terrain before choosing it.
                 float ground = player->GetMap()->GetHeight(snapshot.phaseIds, x, y, z + 2.0f);
@@ -2690,6 +2998,17 @@ void PlayerBotMgr::UpdateDynamicBots()
     std::lock_guard<std::mutex> leaseLock(m_dynamicLock);
     perfLock.Stop();
     m_dynamicLastUpdate = now;
+    if (!m_resurrectionReservations.empty())
+    {
+        auto const stamp = FelsoriaResurrectionRecovery::Clock::now();
+        for (auto it = m_resurrectionReservations.begin(); it != m_resurrectionReservations.end();)
+        {
+            if (stamp >= it->second.until || !ResurrectionLease(it->first, it->second.guid))
+                it = m_resurrectionReservations.erase(it);
+            else
+                ++it;
+        }
+    }
     ProtectDynamicPartyLeases(now);
     RefreshDynamicCreates(now);
     PruneDynamicCache();
@@ -2776,11 +3095,7 @@ void PlayerBotMgr::UpdateDynamicBots()
         {
             auto shared = std::find_if(field.begin(), field.end(), [&](DynamicSnapshot const& other)
             {
-                return other.map == human.map && other.zone == human.zone && other.instance == human.instance &&
-                    other.phase == human.phase && other.phaseIds == human.phaseIds && other.level == human.level &&
-                    SameAlliedPopulationArea(human.map, human.zone, other.area, human.area) &&
-                    GetDynamicAreaRequiredClass(other.map, other.zone, other.area) ==
-                        GetDynamicAreaRequiredClass(human.map, human.zone, human.area);
+                return SameFieldPopulation(other, human);
             });
             if (shared == field.end())
                 field.push_back(human);
@@ -2809,11 +3124,92 @@ void PlayerBotMgr::UpdateDynamicBots()
     std::map<uint32, uint32> wanted;
     for (DynamicSnapshot const& human : field)
         wanted[human.guid] = zoneLimit;
+
+    std::set<uint32> waitingAtGraveyard;
+    auto const hasDestinationCapacity = [&](DynamicSnapshot const& human, uint8 team)
+    {
+        auto const target = factionTargets(human);
+        uint32 count = 0, factionCount = 0;
+        for (auto const& entry : m_dynamicLeases)
+        {
+            DynamicLease const& lease = entry.second;
+            if (lease.purpose != 1 || lease.retiring || lease.humanGuid != human.guid ||
+                lease.targetMap != human.map || lease.targetZone != human.zone ||
+                lease.targetInstance != human.instance)
+                continue;
+            ++count;
+            if (lease.team == team)
+                ++factionCount;
+        }
+        return count + ReservedRecoverySlots(human) < zoneLimit &&
+            factionCount + ReservedRecoverySlots(human, team) < (team == TEAM_ALLIANCE ? target.alliance : target.horde);
+    };
+
     for (auto& entry : m_dynamicLeases)
     {
         DynamicLease& lease = entry.second;
         if (lease.purpose != 1 || lease.retiring)
             continue;
+
+        auto const observed = snapshots.find(entry.first);
+        if (zoneLimit && lease.placed && observed != snapshots.end() && observed->second.bot &&
+            observed->second.guid == lease.guid && now - observed->second.updated < 5000)
+        {
+            DynamicSnapshot const& bot = observed->second;
+            bool const fromLeaseZone = bot.graveyardFromZone && bot.graveyardFromMap == lease.targetMap &&
+                bot.graveyardFromZone == lease.targetZone && bot.graveyardFromInstance == lease.targetInstance;
+            if (fromLeaseZone)
+            {
+                DynamicSnapshot const* owner = nullptr;
+                if (bot.ready && bot.team == lease.team)
+                    for (DynamicSnapshot const& human : field)
+                    {
+                        if (human.map != bot.map || human.zone != bot.zone || human.instance != bot.instance ||
+                            human.phase != bot.phase || human.phaseIds != bot.phaseIds ||
+                            std::abs(int32(human.level) - int32(lease.targetLevel)) > 3 ||
+                            (human.level == 110 && lease.targetLevel != 110) ||
+                            !SameAlliedPopulationArea(bot.map, bot.zone, bot.area, human.area) ||
+                            ClassHallForArea(bot.map, bot.zone, bot.area) != ClassHallForArea(human.map, human.zone, human.area) ||
+                            !IsDynamicRaceAllowedAt(bot.map, bot.zone, bot.area, bot.race, bot.team))
+                            continue;
+                        uint8 const requiredClass = GetDynamicAreaRequiredClass(bot.map, bot.zone, bot.area);
+                        if (requiredClass && requiredClass != bot.klass)
+                            continue;
+                        // Keep the original observer if they follow. Another human can take
+                        // over a nearby bot if their population has space for its faction.
+                        bool const original = human.guid == lease.humanGuid;
+                        float const dx = human.x - bot.x, dy = human.y - bot.y;
+                        if ((!original && dx*dx + dy*dy > 250.0f*250.0f) ||
+                            !hasDestinationCapacity(human, bot.team))
+                            continue;
+                        owner = &human;
+                        if (original)
+                            break;
+                    }
+
+                if (!owner)
+                {
+                    waitingAtGraveyard.insert(entry.first);
+                    continue;
+                }
+                TC_LOG_INFO(LOG_FILTER_PLAYER, "WORLD_BOT_GRAVEYARD_HANDOFF guid=%u from_zone=%u to_zone=%u observer=%u",
+                    bot.guid, bot.graveyardFromZone, bot.zone, owner->guid);
+                lease.humanGuid = owner->guid;
+                lease.targetMap = bot.map;
+                lease.targetZone = bot.zone;
+                lease.targetArea = bot.area;
+                lease.targetInstance = bot.instance;
+                lease.phase = owner->phase;
+                lease.phaseIds = owner->phaseIds;
+                lease.x = bot.x; lease.y = bot.y; lease.z = bot.z; lease.o = bot.o;
+                continue;
+            }
+            if (bot.graveyardRecovery && !bot.graveyardFromZone)
+            {
+                waitingAtGraveyard.insert(entry.first);
+                continue;
+            }
+        }
         bool const originalPresent = std::any_of(field.begin(), field.end(),
             [&](DynamicSnapshot const& h) { return h.guid == lease.humanGuid; });
         if (originalPresent)
@@ -2968,7 +3364,7 @@ void PlayerBotMgr::UpdateDynamicBots()
                 continue;
             }
         }
-        if (lease.purpose != 1)
+        if (lease.purpose != 1 || waitingAtGraveyard.count(entry.first))
             continue;
         auto observedBot = snapshots.find(entry.first);
         if (lease.allocatedAt && now - lease.allocatedAt >= 120000 && !lease.placed &&
@@ -3018,7 +3414,13 @@ void PlayerBotMgr::UpdateDynamicBots()
             ((!IsDynamicRaceAllowedAt(lease.targetMap, lease.targetZone, lease.targetArea, bot->second.race, lease.team)) ||
                 (requiredClass && bot->second.klass != requiredClass)))
             inTargetZone = false;
-        if (inTargetZone && current[lease.humanGuid] <= wanted[lease.humanGuid])
+        // Old-zone leases can still be retiring in batches when the same
+        // observer's already-placed bot takes a slot in the new zone.
+        bool const arrivedFromGraveyard = bot != snapshots.end() && bot->second.guid == lease.guid &&
+            bot->second.graveyardFromZone && now - bot->second.updated < 5000 &&
+            bot->second.map == lease.targetMap && bot->second.zone == lease.targetZone &&
+            bot->second.instance == lease.targetInstance;
+        if (inTargetZone && (current[lease.humanGuid] <= wanted[lease.humanGuid] || arrivedFromGraveyard))
             continue;
         if (lease.guid && DynamicGroupHasHumanGuid(lease.guid))
         {
@@ -3097,7 +3499,8 @@ void PlayerBotMgr::UpdateDynamicBots()
                 lease.targetMap != human.map || lease.targetZone != human.zone || lease.targetInstance != human.instance) continue;
             uint32 const team = lease.team == TEAM_ALLIANCE ? 0 : 1;
             uint32 const desired = team ? target.horde : target.alliance;
-            if (counts[team] <= desired || DynamicGroupHasHumanGuid(lease.guid)) continue;
+            if (counts[team] <= desired || waitingAtGraveyard.count(entry.first) ||
+                DynamicGroupHasHumanGuid(lease.guid)) continue;
             RetireDynamicCharacter(entry.first);
             if (lease.retiring) --counts[team];
         }
@@ -3400,7 +3803,7 @@ void PlayerBotMgr::UpdateDynamicBots()
                     entry.second.targetMap == human.map &&
                     entry.second.targetZone == human.zone)
                     ++matching;
-            if (matching >= wanted[human.guid] || worldCount >= worldLimit)
+            if (matching + ReservedRecoverySlots(human) >= wanted[human.guid] || worldCount >= worldLimit)
                 continue;
             uint32 account = 0;
             for (auto const& entry : m_dynamicLeases)
@@ -3433,7 +3836,8 @@ void PlayerBotMgr::UpdateDynamicBots()
                 if (races[0] != RACE_NONE) forcedTeam = int(PlayerBotRaceTeam(races[0]));
             }
             if (IsNightborneStartingHub(human.map, human.zone, human.placementArea)) forcedTeam = TEAM_HORDE;
-            int const selectedTeam = FelsoriaDynamicPartyPolicy::PickTeam(factionTargets(human), counts[0], counts[1],
+            int const selectedTeam = FelsoriaDynamicPartyPolicy::PickTeam(factionTargets(human),
+                counts[0] + ReservedRecoverySlots(human, TEAM_ALLIANCE), counts[1] + ReservedRecoverySlots(human, TEAM_HORDE),
                 human.territory == FACTION_MASK_ALLIANCE, human.territory == FACTION_MASK_HORDE, forcedTeam);
             if (selectedTeam < 0) continue; // Wait for a legal point for the missing faction.
             DynamicLease& lease = m_dynamicLeases[account];
@@ -3587,8 +3991,8 @@ void PlayerBotMgr::UpdateDynamicBots()
         }
         else if (lease.purpose == 1)
         {
-            session->RequestDynamicPhase(lease.targetMap, lease.targetInstance,
-                lease.phase, lease.phaseIds);
+            if (waitingAtGraveyard.count(entry.first))
+                continue;
             if (lease.placed && (snapshot->second.map != lease.targetMap ||
                 snapshot->second.zone != lease.targetZone ||
                 snapshot->second.instance != lease.targetInstance))
@@ -3599,6 +4003,8 @@ void PlayerBotMgr::UpdateDynamicBots()
                     RetireDynamicCharacter(entry.first);
                 continue;
             }
+            session->RequestDynamicPhase(lease.targetMap, lease.targetInstance,
+                lease.phase, lease.phaseIds);
             if (!lease.placed)
             {
                 session->RequestDynamicPlace(lease.targetMap, lease.x, lease.y, lease.z, lease.o,
@@ -3921,6 +4327,8 @@ void PlayerBotMgr::OnPlayerBotLogout(WorldSession* pSession)
         sWorld->SendGlobalText(outString.c_str(), NULL);
     }
     PlayerBotSession* pBotSession = dynamic_cast<PlayerBotSession*>(pSession);
+    if (pBotSession)
+        pBotSession->ClearResurrectionRecovery();
     if (pBotSession && !pBotSession->HasScheduleByType(BotGlobleScheduleType::BGSType_Online) &&
         !pBotSession->HasScheduleByType(BotGlobleScheduleType::BGSType_Online_GUID))
         pBotSession->ClearAllSchedule();

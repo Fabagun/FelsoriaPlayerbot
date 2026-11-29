@@ -37,6 +37,7 @@
 #include "Log.h"
 #include "MapManager.h"
 #include "ObjectMgr.h"
+#include "PlayerBotMgr.h"
 #include <regex>
 #include "Packets/BattlePayPackets.h"
 #include "QuestData.h"
@@ -4690,6 +4691,225 @@ WorldSafeLocsEntry const* ObjectMgr::GetClosestGraveYard(float x, float y, float
         return entryEntr;
 
     return entryFar;
+}
+
+namespace
+{
+bool IsOrdinaryWorldBotGraveyard(uint32 id)
+{
+    // WorldSafeLocs also contains exits, pet battles and fall recovery anchors.
+    // These IDs were checked against the 7.3.5.26972 client. Use IDs for all locales.
+    static constexpr uint32 excludedIds[] =
+    {
+        809, 810, 829, 830, 891, 892, 935, 938, 972, 1246, 1263, 3600,
+        3601, 3603, 3604, 3606, 3609, 3611, 3612, 3615, 3617, 3618, 3620, 3621,
+        3630, 3632, 3634, 3639, 3645, 3646, 3648, 3649, 3655, 3656, 3660, 3661,
+        3672, 3673, 3674, 3677, 3678, 3679, 3701, 3703, 3704, 3711, 3714, 3715,
+        3716, 3725, 3726, 3733, 3734, 3735, 3741, 3742, 3743, 3755, 3756, 3770,
+        3771, 3774, 3781, 3782, 3783, 3787, 3788, 3789, 3793, 3796, 3819, 3822,
+        3826, 3835, 3837, 3838, 3852, 3854, 3868, 3869, 3879, 3880, 3881, 3904,
+        3916, 3917, 3941, 3953, 3954, 3956, 3958, 3960, 3962, 3963, 3966, 3971,
+        3972, 3973, 3975, 3977, 3991, 3995, 3997, 3999, 4012, 4023, 4025, 4054,
+        4064, 4093, 4140, 4145, 4151, 4152, 4258, 4259, 4260, 4263, 4266, 4285,
+        4290, 4292, 4312, 4349, 4351, 4352, 4354, 4355, 4372, 4405, 4444, 4484,
+        4563, 4573, 4660, 4662, 4722, 4774, 4782, 4790, 4823, 4831, 4855, 4899,
+        4920, 5023, 5040, 5092, 5099, 5103, 5104, 5114, 5123, 5139, 5141, 5195,
+        5196, 5197, 5277, 5286, 5336, 5353, 5366, 5389, 5446, 5457, 5466, 5472,
+        5489, 5501, 5532, 5540, 5549, 5550, 5556, 5557, 5559, 5562, 5570, 5579,
+        5607, 5644, 5645, 5653, 5687, 5706, 5708, 5710, 5730, 5742, 5743, 5746,
+        5747, 5749, 5750, 5751, 5755, 5756, 5761, 5762, 5766, 5773, 5779, 5819,
+        5828, 5832, 5835, 5854, 5864, 5870, 5871, 5879, 5881, 5882, 5890, 5892,
+        5908, 5940, 5958, 5977, 5988, 5990, 5996, 6026, 6112, 6152, 6160, 6162,
+        6204, 6260, 6299, 6300, 6301, 6317, 6330, 6336, 6413, 6417, 6451, 6452,
+        6453,
+    };
+    static constexpr std::pair<uint32, uint32> excludedRanges[] =
+    {
+        {941, 968}, {974, 991}, {999, 1035}, {1052, 1102}, {1109, 1239},
+        {1779, 1782}, {1825, 1843}, {3424, 3531}, {3623, 3626}, {3666, 3670},
+        {3688, 3694}, {3745, 3748}, {3761, 3764}, {3861, 3864}, {3871, 3874},
+        {3923, 3928}, {4007, 4010}, {4156, 4248}, {4964, 4967}, {4969, 4974},
+        {5231, 5242}, {5245, 5271}, {5321, 5330}, {5343, 5350}, {5658, 5662},
+        {5696, 5703}, {5715, 5725}, {6182, 6195}, {6217, 6251}, {6264, 6270},
+        {6319, 6323},
+    };
+    // The Molten Front alternates corpse catchers with separately indexed points.
+    static constexpr std::pair<uint32, uint32> alternateRanges[] =
+    {
+        {2855, 2903}, {2906, 2952}, {2956, 2978}, {3026, 3138},
+    };
+    return !std::binary_search(std::begin(excludedIds), std::end(excludedIds), id) &&
+        std::none_of(std::begin(excludedRanges), std::end(excludedRanges), [id](auto const& range)
+        { return id >= range.first && id <= range.second; }) &&
+        std::none_of(std::begin(alternateRanges), std::end(alternateRanges), [id](auto const& range)
+        { return id >= range.first && id <= range.second && (id - range.first) % 2 == 0; });
+}
+
+bool CanUseWorldBotDestination(Player const& player, WorldSafeLocsEntry const& graveyard, uint32& zone)
+{
+    uint32 area = 0;
+    player.GetMap()->GetZoneAndAreaId(zone, area, graveyard.Loc.X, graveyard.Loc.Y, graveyard.Loc.Z);
+    uint8 const requiredClass = PlayerBotMgr::GetDynamicAreaRequiredClass(graveyard.MapID, zone, area);
+    return zone && (!requiredClass || requiredClass == player.getClass()) &&
+        PlayerBotMgr::IsDynamicRaceAllowedAt(graveyard.MapID, zone, area, player.getRace(), uint8(player.GetTeamId()));
+}
+
+bool HasDryGraveyardFloor(Player const& player, WorldSafeLocsEntry const& graveyard)
+{
+    auto const& loc = graveyard.Loc;
+    Map const* map = player.GetMap();
+    float const floor = map->GetHeight(player.GetPhases(), loc.X, loc.Y, loc.Z + 2.0f, true, 8.0f);
+    if (!std::isfinite(floor) || floor > loc.Z + 2.0f || floor < loc.Z - 3.0f)
+        return false;
+
+    return !(map->getLiquidStatus(loc.X, loc.Y, floor + 0.5f, MAP_ALL_LIQUIDS, nullptr) &
+        (LIQUID_MAP_WATER_WALK | LIQUID_MAP_IN_WATER | LIQUID_MAP_UNDER_WATER));
+}
+}
+
+WorldSafeLocsEntry const* ObjectMgr::GetWorldBotGraveYard(Player const& player)
+{
+    uint32 zone = player.GetZoneId();
+    if (!zone)
+        zone = player.GetCurrentZoneID();
+    uint32 const map = player.GetMapId();
+    uint32 const team = player.GetTeam();
+    uint32 region = zone;
+    // The retail starter pockets can also be reported as their own zones.
+    switch (zone)
+    {
+        case 6450: region = 141; break;  // Shadowglen
+        case 6455: region = 3430; break; // Sunstrider Isle
+        case 6456: region = 3524; break; // Ammen Vale
+        default: break;
+    }
+
+    bool const teldrassilHorde = map == 1 && team == HORDE && (region == 141 || region == 1657);
+    auto const candidate = [&player, map, teldrassilHorde](uint32 id) -> WorldSafeLocsEntry const*
+    {
+        // Exclude Rut'theran here as well as in the preferred link, so
+        // the zone and same-map fallbacks cannot select it again.
+        if (teldrassilHorde && id == 1889)
+            return nullptr;
+
+        WorldSafeLocsEntry const* graveyard = sWorldSafeLocsStore.LookupEntry(id);
+        if (!graveyard || graveyard->MapID != map || !IsOrdinaryWorldBotGraveyard(id) ||
+            !Trinity::IsValidMapCoord(graveyard->Loc.X, graveyard->Loc.Y, graveyard->Loc.Z + 2.0f,
+                (graveyard->Loc.O * M_PI) / 180.0))
+            return nullptr;
+
+        if (teldrassilHorde && id == 90)
+        {
+            uint32 destinationZone = 0;
+            if (!CanUseWorldBotDestination(player, *graveyard, destinationZone) ||
+                (destinationZone != 141 && destinationZone != 1657) ||
+                !HasDryGraveyardFloor(player, *graveyard))
+                return nullptr;
+        }
+        return graveyard;
+    };
+    auto const distanceTo = [&player](WorldSafeLocsEntry const* graveyard)
+    {
+        return player.GetExactDistSq(graveyard->Loc.X, graveyard->Loc.Y, graveyard->Loc.Z);
+    };
+    auto const localRecovery = [&](std::initializer_list<uint32> ids)
+    {
+        WorldSafeLocsEntry const* nearest = nullptr;
+        for (uint32 id : ids)
+            if (WorldSafeLocsEntry const* graveyard = candidate(id))
+            {
+                uint32 destinationZone = 0;
+                if ((!nearest || distanceTo(graveyard) < distanceTo(nearest)) &&
+                    CanUseWorldBotDestination(player, *graveyard, destinationZone) &&
+                    (id != 1889 || destinationZone == 141 || destinationZone == 1657) &&
+                    HasDryGraveyardFloor(player, *graveyard))
+                    nearest = graveyard;
+            }
+        return nearest;
+    };
+
+    // The six Mardum checkpoints are on the scenario map, with no world SQL links.
+    if (map == 1481 && player.getClass() == CLASS_DEMON_HUNTER)
+        if (WorldSafeLocsEntry const* graveyard = localRecovery({5082, 5284, 5083, 5119, 5140, 5188}))
+            return graveyard;
+
+    // Scoped bot links for regions whose player links otherwise lead far away.
+    if (map == 1 && team == HORDE)
+    {
+        if (teldrassilHorde)
+            if (WorldSafeLocsEntry const* graveyard = candidate(90)) // Darnassus east gate (Horde world bots)
+                return graveyard;
+
+        if (zone == 148)
+            if (WorldSafeLocsEntry const* graveyard = localRecovery({469})) // Twilight Vale
+                return graveyard;
+    }
+
+    bool const draeneiIsles = map == 530 && (region == 3524 || region == 3525);
+    bool const eversong = map == 530 && (region == 3430 || region == 3487 || region == 3433);
+    if (draeneiIsles && team == HORDE)
+    {
+        // Stillpine and Bloodmyst Wilderness also have neutral Exodar links.
+        if (WorldSafeLocsEntry const* graveyard = localRecovery({region == 3524 ? 924u : 926u}))
+            return graveyard;
+        if (WorldSafeLocsEntry const* graveyard = localRecovery({region == 3524 ? 926u : 924u}))
+            return graveyard;
+    }
+    if (eversong && team == ALLIANCE && region == 3430)
+    {
+        if (WorldSafeLocsEntry const* graveyard = localRecovery({922})) // Fairbreeze also has a neutral SQL link
+            return graveyard;
+        if (WorldSafeLocsEntry const* graveyard = localRecovery({917})) // Amani Pass
+            return graveyard;
+    }
+
+    auto const teamAllows = [team](GraveYardData const* link)
+    {
+        return !link || !link->team || link->team == team;
+    };
+    auto const nearestLinked = [&](uint32 sourceZone)
+    {
+        auto const links = GraveYardStore.equal_range(sourceZone);
+        WorldSafeLocsEntry const* nearest = nullptr;
+        for (auto it = links.first; it != links.second; ++it)
+            if (teamAllows(&it->second))
+                if (WorldSafeLocsEntry const* graveyard = candidate(it->second.safeLocId))
+                    if (!nearest || distanceTo(graveyard) < distanceTo(nearest))
+                        nearest = graveyard;
+        return nearest;
+    };
+    if (WorldSafeLocsEntry const* graveyard = nearestLinked(zone))
+        return graveyard;
+    if (region != zone)
+        if (WorldSafeLocsEntry const* graveyard = nearestLinked(region))
+            return graveyard;
+
+    // Map 530 also holds Outland. A whole-map search is unsuitable for these regions.
+    if (draeneiIsles || eversong)
+        return nullptr;
+
+    std::set<uint32> considered;
+    std::vector<std::pair<float, uint32>> nearby;
+    for (auto const& link : GraveYardStore)
+    {
+        uint32 const id = link.second.safeLocId;
+        if (!teamAllows(&link.second) || !considered.insert(id).second ||
+            !teamAllows(FindGraveYardData(id, zone)))
+            continue;
+        if (WorldSafeLocsEntry const* graveyard = candidate(id))
+            nearby.emplace_back(distanceTo(graveyard), id);
+    }
+
+    std::sort(nearby.begin(), nearby.end());
+    for (auto const& entry : nearby)
+    {
+        WorldSafeLocsEntry const* graveyard = sWorldSafeLocsStore.LookupEntry(entry.second);
+        uint32 destinationZone = 0;
+        if (CanUseWorldBotDestination(player, *graveyard, destinationZone) &&
+            teamAllows(FindGraveYardData(entry.second, destinationZone)))
+            return graveyard;
+    }
+    return nullptr;
 }
 
 GraveYardData const* ObjectMgr::FindGraveYardData(uint32 id, uint32 zoneId)
