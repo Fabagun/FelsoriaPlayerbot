@@ -14,6 +14,8 @@
 #include "ScriptedCreature.h"
 #include "ScriptedEscortAI.h"
 #include "ScriptSystem.h"
+#include "FelsoriaResurrectionRecovery.h"
+#include "Player.h"
 
 enum ePoints
 {
@@ -34,6 +36,20 @@ npc_escortAI::npc_escortAI(Creature* creature) : ScriptedAI(creature), m_uifollo
 m_uiEscortState(STATE_ESCORT_NONE), MaxPlayerDistance(DEFAULT_MAX_PLAYER_DISTANCE), m_pQuestForEscort(nullptr), m_bIsActiveAttacker(true), m_bIsRunning(false), m_bCanInstantRespawn(false),
 m_bCanReturnToStart(false), DespawnAtEnd(true), DespawnAtFar(true), ScriptWP(false), HasImmuneToNPCFlags(false), GeneratePath(true)
 {}
+
+npc_escortAI::~npc_escortAI()
+{
+    ClearResurrectionEscort();
+}
+
+void npc_escortAI::ClearResurrectionEscort()
+{
+    if (!m_resurrectionEscort.IsEmpty())
+    {
+        FelsoriaResurrectionRecovery::UnregisterEscort(m_resurrectionEscort);
+        m_resurrectionEscort.Clear();
+    }
+}
 
 void npc_escortAI::AttackStart(Unit* who)
 {
@@ -124,6 +140,7 @@ void npc_escortAI::MoveInLineOfSight(Unit* who)
 
 void npc_escortAI::JustDied(Unit* /*killer*/)
 {
+    ClearResurrectionEscort();
     if (!HasEscortState(STATE_ESCORT_ESCORTING) || m_uiPlayerGUID.IsEmpty() || !m_pQuestForEscort)
         return;
 
@@ -146,6 +163,7 @@ void npc_escortAI::JustDied(Unit* /*killer*/)
 
 void npc_escortAI::JustRespawned()
 {
+    ClearResurrectionEscort();
     m_uiEscortState = STATE_ESCORT_NONE;
 
     if (!IsCombatMovementAllowed())
@@ -234,6 +252,8 @@ void npc_escortAI::UpdateAI(uint32 diff)
             if (WaypointList.empty() || CurrentWP == WaypointList.end())
             {
                 LastWaypointReached();
+                if (!m_bCanReturnToStart)
+                    ClearResurrectionEscort();
 
                 if (DespawnAtEnd)
                 {
@@ -512,6 +532,12 @@ void npc_escortAI::Start(bool isActiveAttacker /* = true*/, bool run /* = false 
         me->SetWalk(true);
 
     AddEscortState(STATE_ESCORT_ESCORTING);
+    if (Player* player = GetPlayerForEscort())
+        if (player->IsPlayerBot())
+        {
+            m_resurrectionEscort = player->GetGUID();
+            FelsoriaResurrectionRecovery::RegisterEscort(m_resurrectionEscort);
+        }
 }
 
 void npc_escortAI::SetEscortPaused(bool on)

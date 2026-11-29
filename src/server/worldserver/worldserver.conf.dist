@@ -3031,3 +3031,16 @@ LegionForge.DynamicBots.CreateTimeoutMs = 60000
 LegionForge.DynamicBots.LoginTimeoutMs = 60000
 LegionForge.DynamicBots.Diagnostics.Enable = 0
 
+# Felsoria Dynamic World Bot resurrection recovery (same map and instance)
+# Times are in seconds. The additional search runs only after a successful revive.
+LegionForge.DynamicBots.ResurrectionRecovery.Enable = 0
+LegionForge.DynamicBots.ResurrectionRecovery.Timeout = 120
+LegionForge.DynamicBots.ResurrectionRecovery.CheckInterval = 5
+LegionForge.DynamicBots.ResurrectionRecovery.PreferSameZone = 1
+LegionForge.DynamicBots.ResurrectionRecovery.AvoidPlayerVisibility = 1
+LegionForge.DynamicBots.ResurrectionRecovery.MaxAttempts = 3
+LegionForge.DynamicBots.ResurrectionRecovery.Cooldown = 300
+LegionForge.DynamicBots.ResurrectionRecovery.GraveyardCampProtection = 0
+LegionForge.DynamicBots.ResurrectionRecovery.GraveyardCampDeaths = 3
+LegionForge.DynamicBots.ResurrectionRecovery.GraveyardCampWindow = 300
+LegionForge.DynamicBots.ResurrectionRecovery.Debug = 0

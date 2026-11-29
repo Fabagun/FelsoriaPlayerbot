@@ -3,9 +3,11 @@
 #define __PlayerBotSESSION_H
 
 #include "WorldSession.h"
+#include "Position.h"
 #include <set>
 #include "PlayerBotMgr.h"
 #include "FelsoriaDynamicLifecycle.h"
+#include "FelsoriaResurrectionRecovery.h"
 #include <mutex>
 #include <atomic>
 #include <ctime>
@@ -101,6 +103,12 @@ public:
 	bool IsAccountBotSession() override;
 	// Called on the owning map thread; dynamic world bots use the session death timer.
 	bool HandlesDynamicWorldRevive(Player const* player) const;
+    bool IsLeavingDynamicGraveyard(Player const* player) const;
+    bool HasDynamicGraveyardRecovery(Player const* player) const;
+    bool GetDynamicGraveyardOrigin(Player const* player, uint32& map, uint32& zone, uint32& instance) const;
+    bool UpdateDynamicGraveyardExit(Player* player);
+    void RecordResurrectionPathFailure(uint32 reason);
+    void ClearResurrectionRecovery();
 	static bool DynamicWorldReviveDue(std::chrono::steady_clock::time_point death,
 		std::chrono::steady_clock::time_point now)
 	{
@@ -271,13 +279,54 @@ private:
 	int m_LastCastTime;
 	int m_NoWorldTick;
     uint32 m_RdfStatusTick = 0;
+    bool CanObserveResurrectionRecovery(Player& bot);
+    void BeginResurrectionRecovery(Player& bot, FelsoriaResurrectionRecovery::Time revived);
+    void UpdateResurrectionRecovery();
+    void FinishResurrectionRecovery(Player const* bot, char const* reason);
+
+    struct ResurrectionReview
+    {
+        ResurrectionReview(Player const& bot, FelsoriaResurrectionRecovery::Time revived,
+            FelsoriaResurrectionRecovery::Settings const& settings, bool camp);
+
+        FelsoriaResurrectionRecovery::Settings const settings;
+        FelsoriaResurrectionRecovery::Monitor monitor;
+        Position const revivedAt;
+        uint32 const map, zone, area, instance, phase;
+        std::set<uint32> const phaseIds;
+        uint32 deathMap = 0, deathZone = 0;
+        uint32 lastXP = 0;
+        FelsoriaResurrectionRecovery::Time lastCombat{};
+        bool const camp;
+        bool deferred = false;
+    };
+
+    std::unique_ptr<ResurrectionReview> m_resurrectionReview;
+    FelsoriaResurrectionRecovery::CampHistory m_resurrectionCamp;
+    FelsoriaResurrectionRecovery::Time m_resurrectionCooldown{};
+    Position m_resurrectionDeathPosition;
+    ObjectGuid m_resurrectionCharacter;
+
     uint32 m_dynamicPvPTick = 0;
 	ObjectGuid m_dynamicDeathGuid = ObjectGuid::Empty;
 	std::chrono::steady_clock::time_point m_dynamicDeathSince{};
 	uint32 m_dynamicDeathMap = 0;
+    uint32 m_dynamicDeathZone = 0;
 	uint32 m_dynamicDeathInstance = 0;
-	float m_dynamicDeathX = 0.0f, m_dynamicDeathY = 0.0f;
-	float m_dynamicDeathZ = 0.0f, m_dynamicDeathO = 0.0f;
+	WorldLocation m_dynamicDeathGraveyard;
+	std::chrono::steady_clock::time_point m_dynamicDeathRetryAt{};
+    ObjectGuid m_dynamicGraveyardExitGuid = ObjectGuid::Empty;
+    WorldLocation m_dynamicGraveyardExitLocation;
+    uint32 m_dynamicGraveyardExitInstance = 0;
+    std::chrono::steady_clock::time_point m_dynamicGraveyardExitUntil{};
+    std::chrono::steady_clock::time_point m_dynamicGraveyardExitRetryAt{};
+    struct DynamicGraveyardHandoff
+    {
+        ObjectGuid guid = ObjectGuid::Empty;
+        uint32 fromMap = 0, fromZone = 0, fromInstance = 0;
+        uint32 map = 0, zone = 0, instance = 0;
+        std::chrono::steady_clock::time_point until{};
+    } m_dynamicGraveyardHandoff;
     std::atomic<bool> m_dynamicRetire{false};
 	std::atomic<bool> m_dynamicDormantLogout{false};
 	bool m_dynamicManagedLogout = false; // Owning map thread only.

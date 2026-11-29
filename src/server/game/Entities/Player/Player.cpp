@@ -1911,7 +1911,11 @@ void Player::Update(uint32 p_time)
         }
 
         if (!botGrounding && IsAIEnabled && GetAI())
-            GetAI()->UpdateAI(p_time);
+        {
+            PlayerBotSession* botSession = IsPlayerBot() ? dynamic_cast<PlayerBotSession*>(GetSession()) : nullptr;
+            if (!botSession || !botSession->UpdateDynamicGraveyardExit(this))
+                GetAI()->UpdateAI(p_time);
+        }
     }
 
     if (m_deathState == JUST_DIED)
@@ -7693,6 +7697,99 @@ uint32 Player::DurabilityRepair(uint16 pos, bool cost, float discountMod, bool g
     return TotalCost;
 }
 
+namespace
+{
+struct GraveyardSelection
+{
+    WorldLocation const* InstanceGraveyard;
+    WorldSafeLocsEntry const* WorldGraveyard;
+    bool AllowReleaseInInstance;
+
+    WorldLocation GetTeleportLocation() const
+    {
+        if (InstanceGraveyard)
+            return WorldLocation(InstanceGraveyard->GetMapId(), InstanceGraveyard->GetPositionX(),
+                InstanceGraveyard->GetPositionY(), InstanceGraveyard->GetPositionZ() + 2.0f,
+                InstanceGraveyard->GetOrientation());
+
+        if (WorldGraveyard)
+            return WorldLocation(WorldGraveyard->MapID, WorldGraveyard->Loc.X, WorldGraveyard->Loc.Y,
+                WorldGraveyard->Loc.Z + 2.0f, (WorldGraveyard->Loc.O * M_PI) / 180.0);
+
+        return WorldLocation();
+    }
+};
+
+GraveyardSelection SelectRepopGraveyard(Player& player, bool outInstance, bool worldBot = false)
+{
+    auto const canUse = [&](GraveyardSelection const& selection)
+    {
+        if (!worldBot)
+            return true;
+        WorldLocation const location = selection.GetTeleportLocation();
+        return location.GetMapId() == player.GetMapId() && MapManager::IsValidMapCoord(location);
+    };
+
+    if (Battleground* bg = player.GetBattleground())
+        return { nullptr, bg->GetClosestGraveYard(&player), false };
+
+    bool allowReleaseInInstance = false;
+    if (InstanceScript* instance = player.GetInstanceScript())
+    {
+        if (instance->IsEncounterInProgress())
+        {
+            if (instance->IsAllowingRelease)
+                allowReleaseInInstance = true;
+            else
+                outInstance = true;
+        }
+    }
+
+    if (!outInstance)
+        if (InstanceMap* instance = player.GetMap()->ToInstanceMap())
+            if (WorldLocation const* graveyard = instance->GetClosestGraveYard(player.GetPositionX(),
+                player.GetPositionY(), player.GetPositionZ()))
+            {
+                GraveyardSelection const selection = { graveyard, nullptr, allowReleaseInInstance };
+                if (canUse(selection))
+                    return selection;
+            }
+
+    if (Battlefield* battlefield = sBattlefieldMgr->GetBattlefieldToZoneId(player.GetCurrentZoneID()))
+    {
+        GraveyardSelection const selection = { nullptr, battlefield->GetClosestGraveYard(&player), false };
+        if (canUse(selection))
+            return selection;
+    }
+
+    if (OutdoorPvP* outdoorPvP = sOutdoorPvPMgr->GetOutdoorPvPToZoneId(player.GetCurrentZoneID()))
+        if (WorldSafeLocsEntry const* graveyard = outdoorPvP->GetClosestGraveyard(&player))
+        {
+            GraveyardSelection const selection = { nullptr, graveyard, false };
+            if (canUse(selection))
+                return selection;
+        }
+
+    if (worldBot)
+        return { nullptr, sObjectMgr->GetWorldBotGraveYard(player), false };
+
+    return { nullptr, sObjectMgr->GetClosestGraveYard(player.GetPositionX(), player.GetPositionY(),
+        player.GetPositionZ(), player.GetMapId(), player.GetTeam()), false };
+}
+}
+
+WorldLocation Player::GetGraveyardTeleportLocation()
+{
+    return SelectRepopGraveyard(*this, false, true).GetTeleportLocation();
+}
+
+bool Player::IsLeavingWorldBotGraveyard() const
+{
+    if (PlayerBotSession const* session = dynamic_cast<PlayerBotSession const*>(GetSession()))
+        return session->IsLeavingDynamicGraveyard(this);
+    return false;
+}
+
 void Player::RepopAtGraveyard(bool outInstance /*= false*/)
 {
     // note: this can be called also when the player is alive
@@ -7707,67 +7804,26 @@ void Player::RepopAtGraveyard(bool outInstance /*= false*/)
         SpawnCorpseBones();
     }
 
-    WorldSafeLocsEntry const* ClosestGrave = NULL;
-
-    // Special handle for battleground maps
-    if (Battleground* bg = GetBattleground())
-        ClosestGrave = bg->GetClosestGraveYard(this);
-    else
-    {
-        bool _isAllowingRelease = false;
-
-        // Teleport player to the outside if the dungeon is in a state of progress.
-        if (InstanceScript* instance = GetInstanceScript())
-        {
-            if (instance->IsEncounterInProgress())
-            {
-                if (instance->IsAllowingRelease)
-                    _isAllowingRelease = true;
-                else
-                    outInstance = true;
-            }
-        }
-
-        if (!outInstance)
-        {
-            if (InstanceMap* inst = GetMap()->ToInstanceMap())
-            {
-                if (WorldLocation const* _grave = inst->GetClosestGraveYard(GetPositionX(), GetPositionY(), GetPositionZ()))
-                {
-                    // stop countdown until repop
-                    m_deathTimer = 0;
-
-                    if (_isAllowingRelease)
-                        RemoveFlag(PLAYER_FIELD_PLAYER_FLAGS, PLAYER_FLAGS_IS_OUT_OF_BOUNDS);
-                    else
-                    {
-                        ScheduleDelayedOperation(DELAYED_RESURRECT_PLAYER);
-                        SafeTeleport(_grave->GetMapId(), _grave->GetPositionX(), _grave->GetPositionY(), _grave->GetPositionZ() + 2.0f, _grave->GetOrientation());
-                    }
-                    return;
-                }
-            }
-        }
-
-        if (Battlefield* bf = sBattlefieldMgr->GetBattlefieldToZoneId(GetCurrentZoneID()))
-            ClosestGrave = bf->GetClosestGraveYard(this);
-        else if (sOutdoorPvPMgr->GetOutdoorPvPToZoneId(GetCurrentZoneID()) != nullptr && sOutdoorPvPMgr->GetOutdoorPvPToZoneId(GetCurrentZoneID())->GetClosestGraveyard(this) != nullptr)
-        {
-            if (OutdoorPvP* outdoorPvP = sOutdoorPvPMgr->GetOutdoorPvPToZoneId(GetCurrentZoneID()))
-                ClosestGrave = outdoorPvP->GetClosestGraveyard(this);
-        }
-        else
-            ClosestGrave = sObjectMgr->GetClosestGraveYard(GetPositionX(), GetPositionY(), GetPositionZ(), GetMapId(), GetTeam());
-    }
-
-    // stop countdown until repop
+    GraveyardSelection const graveyard = SelectRepopGraveyard(*this, outInstance);
     m_deathTimer = 0;
 
-    // if grave found and no transport
+    if (graveyard.InstanceGraveyard)
+    {
+        if (graveyard.AllowReleaseInInstance)
+            RemoveFlag(PLAYER_FIELD_PLAYER_FLAGS, PLAYER_FLAGS_IS_OUT_OF_BOUNDS);
+        else
+        {
+            ScheduleDelayedOperation(DELAYED_RESURRECT_PLAYER);
+            SafeTeleport(graveyard.GetTeleportLocation());
+        }
+        return;
+    }
+
+    WorldSafeLocsEntry const* ClosestGrave = graveyard.WorldGraveyard;
     if (ClosestGrave && !GetTransport())
     {
-        SafeTeleport(ClosestGrave->MapID, ClosestGrave->Loc.X, ClosestGrave->Loc.Y, ClosestGrave->Loc.Z + 2.0f, (ClosestGrave->Loc.O * M_PI) / 180); // Orientation is initially in degrees
-        
+        SafeTeleport(graveyard.GetTeleportLocation());
+
         if (isDead())                                        // not send if alive, because it used in TeleportTo()
         {
             WorldPackets::Misc::DeathReleaseLoc packet;
@@ -7780,7 +7836,7 @@ void Player::RepopAtGraveyard(bool outInstance /*= false*/)
         SafeTeleport(m_homebindMapId, m_homebindX, m_homebindY, m_homebindZ, GetOrientation());
 
     RemoveFlag(PLAYER_FIELD_PLAYER_FLAGS, PLAYER_FLAGS_IS_OUT_OF_BOUNDS);
-    
+
     if (ClosestGrave && ClosestGrave->MapID == 1101) //deathmatch instant rev
     {
         AddDelayedEvent(1000, [=]() -> void

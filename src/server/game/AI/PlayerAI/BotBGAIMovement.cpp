@@ -12,6 +12,7 @@
 #include "FelsoriaAVSafety.h"
 #include "DB2Structure.h"
 #include "WorldSession.h"
+#include "PlayerBotSession.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
 #include "VMapFactory.h"
@@ -264,7 +265,7 @@ bool BotBGAIMovement::IsDynamicOutdoorBot() const
         !m_Player->InBattleground() && !m_Player->InArena();
 }
 
-bool BotBGAIMovement::IsSafeDynamicOutdoorPath(Pathfinding const& path, float x, float y, float z) const
+bool BotBGAIMovement::IsSafeDynamicOutdoorPath(Player& player, Pathfinding const& path, float x, float y, float z)
 {
     PathType const type = path.GetPathType();
     if (!(type & PATHFIND_NORMAL) ||
@@ -284,7 +285,7 @@ bool BotBGAIMovement::IsSafeDynamicOutdoorPath(Pathfinding const& path, float x,
     // A usable polygon alone does not guarantee a visible walking surface.
     // Check the route against the phase-aware surface at regular intervals;
     // missing ground and paths far below the terrain must never be splined.
-    Map* map = m_Player->GetMap();
+    Map* map = player.GetMap();
     for (size_t i = 0; i < points.size(); ++i)
     {
         G3D::Vector3 const& point = points[i];
@@ -292,20 +293,52 @@ bool BotBGAIMovement::IsSafeDynamicOutdoorPath(Pathfinding const& path, float x,
             return false;
         uint32 const zone = map->GetZoneId(point.x, point.y, point.z);
         uint32 const area = map->GetAreaId(point.x, point.y, point.z);
-        uint8 const required = PlayerBotMgr::GetDynamicAreaRequiredClass(m_Player->GetMapId(), zone, area);
-        if (zone != m_Player->GetZoneId() || (required && required != m_Player->getClass()) ||
-            !PlayerBotMgr::IsDynamicRaceAllowedAt(m_Player->GetMapId(), zone, area,
-                m_Player->getRace(), uint8(m_Player->GetTeamId())))
+        uint8 const required = PlayerBotMgr::GetDynamicAreaRequiredClass(player.GetMapId(), zone, area);
+        if (zone != player.GetZoneId() || (required && required != player.getClass()) ||
+            !PlayerBotMgr::IsDynamicRaceAllowedAt(player.GetMapId(), zone, area,
+                player.getRace(), uint8(player.GetTeamId())))
             return false;
-        float const ground = map->GetHeight(m_Player->GetPhases(), point.x, point.y,
+        float const ground = map->GetHeight(player.GetPhases(), point.x, point.y,
             point.z + 3.0f);
         if (!std::isfinite(ground) || ground <= INVALID_HEIGHT ||
             point.z < ground - 0.75f || point.z > ground + 2.0f)
             return false;
     }
-    float const ground = map->GetHeight(m_Player->GetPhases(), end.x, end.y, end.z + 3.0f);
+    float const ground = map->GetHeight(player.GetPhases(), end.x, end.y, end.z + 3.0f);
     return std::isfinite(ground) && ground > INVALID_HEIGHT &&
         end.z >= ground - 0.75f && end.z <= ground + 2.0f;
+}
+
+bool BotBGAIMovement::StartWorldGraveyardExit(Player& player, Position const& graveyard, float radius)
+{
+    float const startAngle = frand(0.0f, float(2.0 * M_PI));
+    for (uint8 attempt = 0; attempt < 8; ++attempt)
+    {
+        float x, y;
+        player.GetNearPoint2D(x, y, radius + 5.0f, startAngle + attempt * float(M_PI / 4.0), false);
+        if (graveyard.GetExactDist2dSq(x, y) <= radius * radius)
+            continue;
+
+        float const ground = player.GetMap()->GetHeight(player.GetPhases(), x, y,
+            player.GetPositionZ() + 3.0f);
+        if (!std::isfinite(ground) || ground <= INVALID_HEIGHT ||
+            std::abs(ground - player.GetPositionZ()) > 10.0f || player.GetMap()->IsInWater(x, y, ground))
+            continue;
+
+        PathParameter parameter(player.GetSession()->GetAccountId(), &player);
+        Pathfinding path(&parameter, nullptr, nullptr);
+        float z = ground;
+        path.UpdateAllowedPositionZ(x, y, z);
+        if (!std::isfinite(z) || std::abs(z - ground) > 2.0f ||
+            !path.CalculatePath(x, y, z) || !IsSafeDynamicOutdoorPath(player, path, x, y, z))
+            continue;
+
+        Movement::MoveSplineInit move(player);
+        move.MovebyPath(path.GetPath());
+        move.SetWalk(false);
+        return move.Launch() > 0;
+    }
+    return false;
 }
 
 bool BotBGAIMovement::CanDynamicOutdoorMovementTo(float x, float y, float z)
@@ -318,7 +351,7 @@ bool BotBGAIMovement::CanDynamicOutdoorMovementTo(float x, float y, float z)
     path.UpdateAllowedPositionZ(x, y, z);
     if (!std::isfinite(z) || std::abs(z - requestedZ) > 2.0f)
         return false;
-    if (path.CalculatePath(x, y, z) && IsSafeDynamicOutdoorPath(path, x, y, z))
+    if (path.CalculatePath(x, y, z) && IsSafeDynamicOutdoorPath(*m_Player, path, x, y, z))
         return true;
     WarnRejectedDynamicPath(path, x, y, z);
     return false;
@@ -326,6 +359,9 @@ bool BotBGAIMovement::CanDynamicOutdoorMovementTo(float x, float y, float z)
 
 void BotBGAIMovement::WarnRejectedDynamicPath(Pathfinding const& path, float x, float y, float z)
 {
+    if (m_FieldAI && FelsoriaResurrectionRecovery::Enabled())
+        if (auto* session = dynamic_cast<PlayerBotSession*>(m_Player->GetSession()))
+            session->RecordResurrectionPathFailure(uint32(path.GetPathType()));
     static std::mutex warningLock;
     static std::map<uint32, uint32> lastWarningByMap;
     uint32 const now = getMSTime();
@@ -2707,6 +2743,9 @@ void BotBGAIMovement::MovementTo(float x, float y, float z, float offset /* = 0 
         }
         if(uint32(now-m_IdleSplineProgressTime)<4000)return;
         // A spline flag is not evidence of actual progress. Retry native safe routing.
+        if (FelsoriaResurrectionRecovery::Enabled())
+            if (auto* session = dynamic_cast<PlayerBotSession*>(m_Player->GetSession()))
+                session->RecordResurrectionPathFailure(0x100);
         ClearMovement();m_Player->GetMotionMaster()->Clear();
         TC_LOG_INFO(LOG_FILTER_PATH_GENERATOR,"DYNAMIC_BOT_IDLE_RETRY bot=%s map=%u reason=no_spline_progress",m_Player->GetName(),m_Player->GetMapId());
     }else m_IdleSplineProgressTime=0;
@@ -2766,7 +2805,7 @@ void BotBGAIMovement::MovementTo(float x, float y, float z, float offset /* = 0 
         delete pathParam;m_MovementTick=0;return;
     }
 	if (IsDynamicOutdoorBot() &&
-        (!result || !IsSafeDynamicOutdoorPath(path, posx, posy, posz)))
+        (!result || !IsSafeDynamicOutdoorPath(*m_Player, path, posx, posy, posz)))
     {
         WarnRejectedDynamicPath(path, posx, posy, posz);
         delete pathParam;
@@ -2914,7 +2953,7 @@ void BotBGAIMovement::MovementTo(ObjectGuid guid, float offset /* = 0 */)
         delete pathParam;m_MovementTick=0;return;
     }
 	if (IsDynamicOutdoorBot() &&
-        (!result || !IsSafeDynamicOutdoorPath(path, posx, posy, posz)))
+        (!result || !IsSafeDynamicOutdoorPath(*m_Player, path, posx, posy, posz)))
     {
         WarnRejectedDynamicPath(path, posx, posy, posz);
         delete pathParam;
@@ -2997,7 +3036,7 @@ void BotBGAIMovement::MovementToTarget()
         delete pathParam;m_MovementTick=0;return;
     }
 		if (IsDynamicOutdoorBot() &&
-            (!result || !IsSafeDynamicOutdoorPath(path, posx, posy, posz)))
+            (!result || !IsSafeDynamicOutdoorPath(*m_Player, path, posx, posy, posz)))
         {
             WarnRejectedDynamicPath(path, posx, posy, posz);
             delete pathParam;

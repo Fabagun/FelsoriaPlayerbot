@@ -32,7 +32,7 @@ enum eEscortState
 struct npc_escortAI : public ScriptedAI
 {
         explicit npc_escortAI(Creature* creature);
-        ~npc_escortAI() {}
+        ~npc_escortAI() override;
 
         // CreatureAI functions
         void AttackStart(Unit* who);
@@ -96,6 +96,8 @@ struct npc_escortAI : public ScriptedAI
     Player* GetPlayerForEscort();
 
     private:
+        void ClearResurrectionEscort();
+        ObjectGuid m_resurrectionEscort;
         bool AssistPlayerInCombat(Unit* who);
         bool IsPlayerOrGroupInRange();
         void FillPointMovementListForCreature();

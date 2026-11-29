@@ -2,6 +2,7 @@
 #define BOT_WORLD_TRAVEL_H
 
 #include "Common.h"
+#include "FelsoriaResurrectionRecovery.h"
 #include <cstddef>
 #include <memory>
 #include <set>
@@ -21,6 +22,12 @@ public:
     void Observe(bool interrupted);
     bool Update(BotBGAIMovement* movement);
     void Reset();
+    void ReplanFromCurrentPosition();
+    FelsoriaResurrectionRecovery::Intent RecoveryIntent() const;
+    // 0: no eligible loaded objectives, 1: probed but no safe route, 2: valid route.
+    static uint8 FindRecoveryRoute(Player const& player, uint32 zone, Position const& origin,
+        Position const& avoid, Position& goal, bool escapeProbe);
+    void StartRecoveryLeg(Position const& objective);
     Activity GetActivity() const
     {
         return !_target.route.empty() && _target.progress < _target.route.size() ?
@@ -52,7 +59,10 @@ private:
     std::shared_ptr<void const> _graphIdentity;
     uint8 _recovery = 0;
     uint32 _blockedFrom = 0, _blockedTo = 0, _blockedUntil = 0;
+    Position _recoveryGoal;
+    uint32 _recoveryLegUntil = 0;
     bool _active = false;
+    bool _replanFromCurrentPosition = false;
     bool _clearOldMovement = false;
 };
 

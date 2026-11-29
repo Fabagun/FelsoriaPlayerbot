@@ -201,6 +201,9 @@ inline bool IsBlocked(Unit const* attacker, Unit const* target)
     if (attackerOwner->InBattleground() || targetOwner->InBattleground() ||
         attackerOwner->InArena() || targetOwner->InArena())
         return false;
+    // World bots leaving a graveyard cannot participate in PvP in either direction.
+    if (attackerOwner->IsLeavingWorldBotGraveyard() || targetOwner->IsLeavingWorldBotGraveyard())
+        return true;
     // Both ends of a boundary are protected. Check owners as well as pets.
     return IsProtected(attacker) || IsProtected(target) ||
         IsProtected(attackerOwner) || IsProtected(targetOwner);

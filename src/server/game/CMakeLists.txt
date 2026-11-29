@@ -24,8 +24,13 @@ endif ()
 
 GroupSources(${CMAKE_CURRENT_SOURCE_DIR})
 
+# Register the recovery translation unit explicitly for existing build trees.
+set(WORLD_BOT_RECOVERY_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/PlayerBot/FelsoriaResurrectionRecovery.cpp")
+list(REMOVE_ITEM PRIVATE_SOURCES "${WORLD_BOT_RECOVERY_SOURCE}")
+
 add_library(game
   ${PRIVATE_SOURCES}
+  "${WORLD_BOT_RECOVERY_SOURCE}"
 )
 
 CollectIncludeDirectories(

@@ -83,6 +83,7 @@ public:
 	void SyncPosition(Position& pos, bool immed = false);
 	bool CanMovementTo(float x, float y, float z);
 	bool CanDynamicOutdoorMovementTo(float x, float y, float z);
+    static bool StartWorldGraveyardExit(Player& player, Position const& graveyard, float radius);
 	bool SimulationMovementTo(float x, float y, float z, Position& outPos);
 
 	static uint32 GetTargetFindpathPointCount(Player* self, Unit* pTarget);
@@ -122,7 +123,7 @@ private:
     void FollowWSGCarrier(Player* carrier);
 	void TeleportToValidPosition();
 	bool IsDynamicOutdoorBot() const;
-	bool IsSafeDynamicOutdoorPath(Pathfinding const& path, float x, float y, float z) const;
+	static bool IsSafeDynamicOutdoorPath(Player& player, Pathfinding const& path, float x, float y, float z);
 	void WarnRejectedDynamicPath(Pathfinding const& path, float x, float y, float z);
 
 private:

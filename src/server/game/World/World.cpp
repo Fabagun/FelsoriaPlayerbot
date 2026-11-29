@@ -114,6 +114,7 @@
 #include "WorldSession.h"
 #include "WorldStateMgr.h"
 #include "PlayerBotMgr.h"
+#include "FelsoriaResurrectionRecovery.h"
 #include "FieldBotMgr.h"
 #include "PlayerBotTalkMgr.h"
 #include "AIWaypointsMgr.h"
@@ -494,6 +495,7 @@ void World::LoadConfigSettings(bool reload)
         sLog->LoadFromConfig();
     }
 
+    FelsoriaResurrectionRecovery::LoadSettings();
     m_defaultDbcLocale = LocaleConstant(sConfigMgr->GetIntDefault("DBC.Locale", 0));
     if (m_defaultDbcLocale >= MAX_LOCALES || m_defaultDbcLocale < LOCALE_enUS || m_defaultDbcLocale == LOCALE_none)
     {

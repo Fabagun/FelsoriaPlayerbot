@@ -192,7 +192,7 @@ namespace
         return graph;
     }
 
-    bool Eligible(Player const* player, Node const& node)
+    bool Eligible(Player const* player, Node const& node, uint32 zone)
     {
         if (!(node.phase & player->GetPhaseMask()))
             return false;
@@ -209,9 +209,9 @@ namespace
             ((node.kind == HUB && faction->IsHostileTo(*mine)) ||
              (node.kind == HUNT && faction->IsFriendlyTo(*mine)))) return false;
         uint8 required = PlayerBotMgr::GetDynamicAreaRequiredClass(player->GetMapId(),
-            player->GetZoneId(), node.area);
+            zone, node.area);
         if ((required && required != player->getClass()) ||
-            !PlayerBotMgr::IsDynamicRaceAllowedAt(player->GetMapId(), player->GetZoneId(), node.area,
+            !PlayerBotMgr::IsDynamicRaceAllowedAt(player->GetMapId(), zone, node.area,
                 player->getRace(), uint8(player->GetTeamId())))
             return false;
         if (node.kind == HUNT && (node.minLevel > player->getLevel() + 3 ||
@@ -266,7 +266,7 @@ namespace
             {
                 uint32 next = link.first;
                 if ((current == blockedFrom && next == blockedTo) ||
-                    !Eligible(player, graph.nodes[next]) || seen[next]) continue;
+                    !Eligible(player, graph.nodes[next], player->GetZoneId()) || seen[next]) continue;
                 float cost = costs[current] + link.second;
                 if (cost < costs[next]) { costs[next] = cost; previous[next] = int(current); }
             }
@@ -290,15 +290,92 @@ namespace
 
 BotWorldTravel::BotWorldTravel(Player* owner) : _owner(owner) { }
 
+FelsoriaResurrectionRecovery::Intent BotWorldTravel::RecoveryIntent() const
+{
+    using namespace FelsoriaResurrectionRecovery;
+    if (!_active || _target.paused || _target.progress >= _target.route.size() || !_graphIdentity)
+        return {};
+    auto const graph = std::static_pointer_cast<Graph const>(_graphIdentity);
+    uint32 const leg = _target.route[_target.progress];
+    Node const& node = graph->nodes[leg];
+    return {{node.x, node.y, node.z}, (graph->serial << 16) | leg, FelsoriaResurrectionRecovery::Activity::Travel};
+}
+
+uint8 BotWorldTravel::FindRecoveryRoute(Player const& player, uint32 zone, Position const& origin,
+    Position const& avoid, Position& goal, bool escapeProbe)
+{
+    using namespace FelsoriaResurrectionRecovery;
+    std::shared_ptr<Graph const> graph;
+    {
+        std::lock_guard<std::mutex> guard(graphLock);
+        auto const found = graphs.find({player.GetMapId(), zone});
+        if (found == graphs.end())
+            return 0;
+        graph = found->second;
+    }
+
+    Point const start = ToPoint(origin);
+    Point const unsuitable = ToPoint(avoid);
+    std::vector<std::pair<float, uint16>> candidates;
+    for (uint16 i = 0; i < graph->nodes.size(); ++i)
+    {
+        Node const& node = graph->nodes[i];
+        Point const point{node.x, node.y, node.z};
+        float const dist = point.DistanceSq(start);
+        float const minimum = escapeProbe ? 38.0f : 14.0f;
+        if (dist < minimum * minimum || dist > 190.0f * 190.0f ||
+            point.DistanceSq(unsuitable) < 38.0f * 38.0f ||
+            (node.kind == SCENIC && graph->links[i].empty()) ||
+            !Eligible(&player, node, zone) ||
+            !player.GetMap()->IsGridLoaded(node.x, node.y))
+            continue;
+        candidates.emplace_back(dist, i);
+    }
+    std::sort(candidates.begin(), candidates.end());
+    auto const end = Clock::now() + std::chrono::milliseconds(3);
+    unsigned probed = 0;
+    for (size_t n = 0; n < candidates.size() && n < 3 && probed < 2 && Clock::now() < end; ++n)
+    {
+        Node const& node = graph->nodes[candidates[n].second];
+        Position result(node.x, node.y, node.z, 0.0f);
+        float floor = 0.0f;
+        if (!Ground(player, result, floor))
+            continue;
+        result.Relocate(node.x, node.y, floor, 0.0f);
+        ++probed;
+        if (SafeRoute(player, zone, origin, result))
+        {
+            goal = result;
+            return 2;
+        }
+    }
+    return probed >= 2 ? 1 : 0;
+}
+
+void BotWorldTravel::StartRecoveryLeg(Position const& objective)
+{
+    Reset();
+    _recoveryGoal = objective;
+    _recoveryLegUntil = getMSTime() + 20000;
+}
+
 void BotWorldTravel::Reset()
 {
     _active = false;
+    _recoveryLegUntil = 0;
+    _replanFromCurrentPosition = false;
     _nextDecision = 0;
     _target = Target();
     _recovery = 0;
     _blockedFrom = _blockedTo = _blockedUntil = 0;
     _graphIdentity.reset();
     _phaseIds.clear();
+}
+
+void BotWorldTravel::ReplanFromCurrentPosition()
+{
+    _replanFromCurrentPosition = true;
+    _nextDecision = 0;
 }
 
 void BotWorldTravel::Observe(bool interrupted)
@@ -342,6 +419,16 @@ bool BotWorldTravel::Update(BotBGAIMovement* movement)
         return false;
 
     uint32 now = getMSTime();
+    if (_recoveryLegUntil)
+    {
+        if (int32(now - _recoveryLegUntil) < 0 && _owner->GetExactDistSq(&_recoveryGoal) > 9.0f)
+        {
+            movement->MovementTo(_recoveryGoal.GetPositionX(), _recoveryGoal.GetPositionY(), _recoveryGoal.GetPositionZ());
+            return true;
+        }
+        _recoveryLegUntil = 0;
+        movement->ClearMovement();
+    }
     if (_clearOldMovement)
     {
         movement->ClearMovement();
@@ -378,7 +465,7 @@ bool BotWorldTravel::Update(BotBGAIMovement* movement)
         return false;
     }
 
-    auto nearest = [&]() -> uint32
+    auto nearest = [&](bool requirePath) -> uint32
     {
         uint32 result = uint32(graph->nodes.size());
         std::vector<std::pair<float, uint32>> candidates;
@@ -388,23 +475,46 @@ bool BotWorldTravel::Update(BotBGAIMovement* movement)
             float d = std::hypot(_owner->GetPositionX() - node.x,
                 _owner->GetPositionY() - node.y);
             if (std::abs(_owner->GetPositionZ() - node.z) < 35.0f &&
-                Eligible(_owner, node)) candidates.emplace_back(d, n);
+                Eligible(_owner, node, _zone)) candidates.emplace_back(d, n);
         }
         std::sort(candidates.begin(), candidates.end());
         for (size_t n = 0; n < candidates.size() && n < 6; ++n)
-            if (ValidGround(_owner, graph->nodes[candidates[n].second]))
+        {
+            Node const& node = graph->nodes[candidates[n].second];
+            if (ValidGround(_owner, node) && (!requirePath ||
+                movement->CanDynamicOutdoorMovementTo(node.x, node.y, node.z)))
                 return candidates[n].second;
+        }
         return result;
     };
+
+    if (_replanFromCurrentPosition)
+    {
+        _replanFromCurrentPosition = false;
+        if (!_target.route.empty())
+        {
+            uint32 const start = nearest(true);
+            _target.route = Route(*graph, _owner, start, _target.destination, start, start);
+            _target.progress = 0;
+            _target.localTick = 0;
+            _target.lastProgress = now;
+            _target.until = 0;
+            _target.closest = std::numeric_limits<float>::infinity();
+            _recovery = 0;
+        }
+    }
 
     bool const arrived = !_target.route.empty() && _target.progress >= _target.route.size();
     if (_target.route.empty() || (arrived && _target.until &&
         int32(now - _target.until) >= 0) ||
         (_target.started && now - _target.started > 600000))
     {
-        uint32 start = nearest();
+        uint32 start = nearest(false);
         if (start >= graph->nodes.size())
         {
+            if (FelsoriaResurrectionRecovery::Enabled() && std::any_of(graph->nodes.begin(), graph->nodes.end(),
+                [&](Node const& node) { return Eligible(_owner, node, _zone); }))
+                session->RecordResurrectionPathFailure(0x800);
             _target = Target();
             _nextDecision = now + 5000;
             return false;
@@ -418,7 +528,7 @@ bool BotWorldTravel::Update(BotBGAIMovement* movement)
         for (uint32 n = 0; n < graph->nodes.size(); ++n)
         {
             Node const& node = graph->nodes[n];
-            if (n == start || !Eligible(_owner, node))
+            if (n == start || !Eligible(_owner, node, _zone))
                 continue;
             bool preferred = _target.activity == EXPLORE ||
                 (_target.activity == TOWN && node.kind == HUB) ||
@@ -454,6 +564,8 @@ bool BotWorldTravel::Update(BotBGAIMovement* movement)
         }
         if (goal >= graph->nodes.size())
         {
+            if (!candidates.empty())
+                session->RecordResurrectionPathFailure(0x800);
             // An isolated/single-node town is still useful for local activity.
             // Otherwise the existing safe local walker takes over immediately.
             if (graph->nodes[start].local.size() > 1 &&
@@ -535,7 +647,7 @@ bool BotWorldTravel::Update(BotBGAIMovement* movement)
         return true;
     }
     Node const& node = graph->nodes[_target.route[_target.progress]];
-    if (!Eligible(_owner, node) || !ValidGround(_owner, node))
+    if (!Eligible(_owner, node, _zone) || !ValidGround(_owner, node))
     {
         _target = Target();
         _nextDecision = now + 5000;
@@ -563,6 +675,7 @@ bool BotWorldTravel::Update(BotBGAIMovement* movement)
     }
     if (now - _target.lastProgress > 8000)
     {
+        session->RecordResurrectionPathFailure(0x400);
         _target.lastProgress = now;
         if (++_recovery == 1)
             movement->ClearMovement(); // Retry current navmesh section once.
@@ -571,7 +684,7 @@ bool BotWorldTravel::Update(BotBGAIMovement* movement)
             uint32 previous = _target.route[_target.progress ? _target.progress - 1 : 0];
             _blockedFrom = previous; _blockedTo = _target.route[_target.progress];
             _blockedUntil = now + 120000;
-            uint32 start = nearest();
+            uint32 start = nearest(false);
             if (start >= graph->nodes.size()) start = previous;
             _target.route = Route(*graph, _owner, start, _target.destination,
                 _blockedFrom, _blockedTo);
