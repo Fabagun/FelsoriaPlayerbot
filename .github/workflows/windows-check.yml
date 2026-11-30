@@ -327,7 +327,7 @@ jobs:
           }
           $expectedProfile = @{
             'DungeonFinder.DebugJoin' = 0; 'Battleground.CastDeserter' = 0
-            'ClientCacheVersion' = 20261110; 'HotfixCacheVersion' = 20261110
+            'ClientCacheVersion' = 20261110; 'HotfixCacheVersion' = 2026112903
           }
           $installedConf = Get-Content -LiteralPath (Join-Path $install 'worldserver.conf.dist') -Raw
           foreach ($entry in $expectedProfile.GetEnumerator()) {
