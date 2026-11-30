@@ -13,6 +13,9 @@ public:
     void ChangeRace(Player* player);
     void Customize(Player* player);
     void Boost(Player* player);
+    static constexpr uint32 Level110ProductId = 109;
+    bool CanStartLevel110Boost(Player* player) const;
+    uint32 ResolveLevel110BoostSpec(Player const* player) const;
     void ApplyPendingBoost(Player* player);
     void RestoreDeletedCharacter(WorldSession* session);
 
