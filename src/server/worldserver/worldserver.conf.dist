@@ -999,7 +999,16 @@ ClientCacheVersion = 20261110
 #                     from DB and not recently been used to trigger client side cache reset.
 #        Default:     0 - (Use DB value from world DB version.hotfix_id field)
 
-HotfixCacheVersion = 20261110
+HotfixCacheVersion = 2026112903
+
+#
+#    Felsoria.NativeArtifactSkins
+#        Description: Show account-owned artifact skins at the native Artifact Forge.
+#                     Use a new HotfixCacheVersion when changing this setting.
+#        Default:     1 - Enabled
+#                     0 - Disabled
+
+Felsoria.NativeArtifactSkins = 1
 
 #
 #    Event.Announce

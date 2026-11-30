@@ -17,6 +17,9 @@
  */
 
 #include "ArtifactPackets.h"
+
+class Player;
+namespace FelsoriaNativeArtifactSkins { void SyncEntitlementAtForge(Player& player); }
 #include "WorldSession.h"
 #include "BattlegroundAlteracValley.h"
 #include "CellImpl.h"
@@ -2283,6 +2286,7 @@ void GameObject::Use(Unit* user)
             artifactForgeOpened.ArtifactGUID = artifact->GetGUID();
             artifactForgeOpened.GameObjectGUID = GetGUID();
             player->GetSession()->SetFelsoriaArtifactForgeContext(artifact->GetGUID(), GetGUID());
+            FelsoriaNativeArtifactSkins::SyncEntitlementAtForge(*player);
             player->SendDirectMessage(artifactForgeOpened.Write());
             return;
         }
