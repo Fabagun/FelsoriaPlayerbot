@@ -23,6 +23,7 @@
 #include "WorldSession.h"
 #include "Player.h"
 #include "BattlePayData.h"
+#include "DB2Stores.h"
 #include "DatabaseEnv.h"
 #include "World.h"
 #include "Configuration/Config.h"
@@ -388,6 +389,9 @@ auto BattlepayManager::ProductFilter(Product product) -> bool
 
     if (product.ClassMask && (player->getClassMask() & product.ClassMask) == 0)
         return false;
+
+    if (product.ProductID == CharacterService::Level110ProductId && product.WebsiteType == CharacterBoost)
+        return !player->IsPlayerBot() && !_session->IsAccountBotSession();
 
     for (auto& itr : product.Items)
     {
@@ -849,19 +853,40 @@ void BattlepayManager::SendBattlePayDistribution(uint32 productId, uint8 status,
     _session->SendPacket(distributionBattlePay.Write());
 }
 
-void BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCharGuid, uint64 distributionId, uint32 productId, uint16 specId, uint16 choiceId)
+bool BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCharGuid, uint64 distributionId, uint32 productId, uint16 specId, uint16 choiceId)
 {
     uint32 const accountId = _session->GetAccountId();
+    Player* onlineBoostTarget = _session->GetPlayer();
+    bool const boost110 = productId == CharacterService::Level110ProductId;
+    bool const applyInGame = boost110 && onlineBoostTarget && onlineBoostTarget->GetGUID() == targetCharGuid;
     auto const characterInfo = sWorld->GetCharacterInfo(targetCharGuid);
 
-    if (!characterInfo || characterInfo->AccountId != accountId)
+    if (!applyInGame && (!characterInfo || characterInfo->AccountId != accountId))
     {
         TC_LOG_ERROR(
             LOG_FILTER_SQL,
             "Character boost assignment rejected: account %u does not own character " UI64FMTD ".",
             accountId,
             targetCharGuid.GetCounter());
-        return;
+        return false;
+    }
+
+    if (boost110 && (_session->IsAccountBotSession() || _session->IsBotSession()))
+        return false;
+
+    if (boost110 && LoginDatabase.PQuery("SELECT id FROM account_character_boost WHERE account_id=%u "
+        "AND target_guid=" UI64FMTD " AND state=1 LIMIT 1", accountId, targetCharGuid.GetCounter()))
+        return false;
+
+    if (applyInGame)
+    {
+        if (!sCharacterService->CanStartLevel110Boost(onlineBoostTarget))
+            return false;
+        if (!specId)
+            specId = uint16(sCharacterService->ResolveLevel110BoostSpec(onlineBoostTarget));
+        ChrSpecializationEntry const* spec = sChrSpecializationStore.LookupEntry(specId);
+        if (!spec || spec->ClassID != onlineBoostTarget->getClass())
+            return false;
     }
 
     if (productId == 100)
@@ -872,7 +897,7 @@ void BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCha
         if (!levelResult || (online ? online->getLevel() : levelResult->Fetch()[0].GetUInt8()) >= 100)
         {
             TC_LOG_ERROR(LOG_FILTER_CHARACTER,"FELSORIA_BOOST100_ASSIGN_REJECTED_ALREADY_LEVEL100 account=%u",accountId);
-            return;
+            return false;
         }
     }
 
@@ -891,7 +916,7 @@ void BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCha
             "Character boost assignment rejected: no available entitlement for account %u, distribution " UI64FMTD ".",
             accountId,
             distributionId);
-        return;
+        return false;
     }
 
     // FELSORIA_BOOST100_CLAIM_HOTFIX_V1: finish assignment before verification.
@@ -928,7 +953,7 @@ void BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCha
             "Character boost assignment was not confirmed for account %u, distribution " UI64FMTD ".",
             accountId,
             distributionId);
-        return;
+        return false;
     }
 
     WorldPackets::BattlePay::UpgradeStarted upgrade;
@@ -941,18 +966,24 @@ void BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCha
     assignResponse.unkint2 = 0;
     _session->SendPacket(assignResponse.Write());
 
-    auto purchase = GetPurchase();
-    purchase->ProductID = productId;
-    purchase->DistributionId = distributionId;
-    purchase->TargetCharacter = targetCharGuid;
-    purchase->Status =
-        DistributionStatus::BATTLE_PAY_DIST_STATUS_ADD_TO_PROCESS;
+    if (boost110)
+        SendBattlePayDistribution(productId, DistributionStatus::BATTLE_PAY_DIST_STATUS_ADD_TO_PROCESS,
+            distributionId, targetCharGuid);
+    else
+    {
+        auto purchase = GetPurchase();
+        purchase->ProductID = productId;
+        purchase->DistributionId = distributionId;
+        purchase->TargetCharacter = targetCharGuid;
+        purchase->Status =
+            DistributionStatus::BATTLE_PAY_DIST_STATUS_ADD_TO_PROCESS;
 
-    SendBattlePayDistribution(
-        productId,
-        purchase->Status,
-        distributionId,
-        targetCharGuid);
+        SendBattlePayDistribution(
+            productId,
+            purchase->Status,
+            distributionId,
+            targetCharGuid);
+    }
 
     TC_LOG_INFO(
         LOG_FILTER_SQL,
@@ -960,11 +991,14 @@ void BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCha
         accountId,
         targetCharGuid.GetCounter(),
         uint32(specId));
+    if (applyInGame)
+        sCharacterService->ApplyPendingBoost(onlineBoostTarget);
+    return true;
 }
 void BattlepayManager::Update(uint32 diff)
 {
     auto& data = _actualTransaction;
-    if (_session->IsFelsoriaArtifactPurchase(data.PurchaseID))
+    if (data.ProductID == CharacterService::Level110ProductId || _session->IsFelsoriaArtifactPurchase(data.PurchaseID))
         return;
     auto& product = sBattlePayDataStore->GetProduct(data.ProductID);
 

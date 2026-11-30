@@ -17,6 +17,8 @@
 
 #include <boost/regex.hpp>
 #include "DB2HotfixGenerator.h"
+
+namespace FelsoriaNativeArtifactSkins { void RegisterHotfixes(); }
 #include "DB2Stores.h"
 #include "Common.h"
 #include "DB2LoadInfo.h"
@@ -2452,6 +2454,7 @@ void DB2Manager::LoadHotfixData()
     auto result = HotfixDatabase.Query("SELECT Id, TableHash, RecordId, Deleted FROM hotfix_data ORDER BY Id");
     if (!result)
     {
+        FelsoriaNativeArtifactSkins::RegisterHotfixes();
         TC_LOG_INFO(LOG_FILTER_SERVER_LOADING, ">> Loaded 0 hotfix info entries.");
         return;
     }
@@ -2484,6 +2487,7 @@ void DB2Manager::LoadHotfixData()
             if (auto store = Trinity::Containers::MapGetValuePtr(_stores, deletedRecord.first.first))
                 store->EraseRecord(deletedRecord.first.second);
 
+    FelsoriaNativeArtifactSkins::RegisterHotfixes();
     TC_LOG_INFO(LOG_FILTER_SERVER_LOADING, ">> Loaded %u hotfix records in %u ms", count, GetMSTimeDiffToNow(oldMSTime));
 }
 

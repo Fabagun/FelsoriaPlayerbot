@@ -91,20 +91,6 @@ public:
             return true;
         }
 
-        uint32 const specializationId =
-            player->GetUInt32Value(PLAYER_FIELD_CURRENT_SPEC_ID);
-
-        ChrSpecializationEntry const* specialization =
-            sChrSpecializationStore.LookupEntry(specializationId);
-
-        if (!specialization ||
-            specialization->ClassID != player->getClass())
-        {
-            chatHandler->SendSysMessage(
-                "Select a valid specialization before claiming the boost.");
-            return false;
-        }
-
         QueryResult entitlement = LoginDatabase.PQuery(
             "SELECT product_id, distribution_id "
             "FROM account_character_boost "
@@ -123,6 +109,15 @@ public:
         uint32 const productId = fields[0].GetUInt32();
         uint64 const distributionId = fields[1].GetUInt64();
 
+        uint32 const specializationId = productId == CharacterService::Level110ProductId ?
+            sCharacterService->ResolveLevel110BoostSpec(player) : player->GetSpecializationId();
+        ChrSpecializationEntry const* specialization = sChrSpecializationStore.LookupEntry(specializationId);
+        if (!specialization || specialization->ClassID != player->getClass())
+        {
+            chatHandler->SendSysMessage("Select a valid specialization before claiming the boost.");
+            return false;
+        }
+
         if (!sBattlePayDataStore->ProductExist(productId))
         {
             chatHandler->SendSysMessage(
@@ -136,27 +131,18 @@ public:
             return false;
         }
 
-        session->GetBattlePayMgr()->AssignDistributionToCharacter(
-            player->GetGUID(),
-            distributionId,
-            productId,
-            uint16(specializationId),
-            0);
-
-        QueryResult assigned = LoginDatabase.PQuery(
-            "SELECT id FROM account_character_boost WHERE account_id=%u AND product_id=%u "
-            "AND distribution_id=" UI64FMTD " AND target_guid=" UI64FMTD
-            " AND specialization_id=%u AND state=1",
-            session->GetAccountId(),productId,distributionId,player->GetGUID().GetCounter(),specializationId);
-        if (!assigned)
+        if (!session->GetBattlePayMgr()->AssignDistributionToCharacter(
+            player->GetGUID(), distributionId, productId, uint16(specializationId), 0))
         {
-            chatHandler->SendSysMessage("Boost assignment failed. No success was confirmed. Report this message; do not buy another boost.");
+            chatHandler->SendSysMessage("The boost could not be assigned. Your purchase remains available.");
             return false;
         }
 
-        chatHandler->SendSysMessage(
-            "Character boost assigned. Log out to the character selection "
-            "screen, then log back into this character.");
+        if (productId == CharacterService::Level110ProductId)
+            chatHandler->SendSysMessage("Level 110 boost is activating on this character.");
+        else
+            chatHandler->SendSysMessage(
+                "Character boost assigned. Log out to the character selection screen, then log back into this character.");
 
         return true;
     }

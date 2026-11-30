@@ -17,6 +17,7 @@
 
 #include "BattlePayPackets.h"
 #include "BattlePayMgr.h"
+#include "CharacterService.h"
 #include "BattlePayData.h"
 #include "ObjectMgr.h"
 #include "ObjectAccessor.h"
@@ -578,6 +579,85 @@ void WorldSession::HandleGetProductList(WorldPackets::BattlePay::GetProductList&
     GetBattlePayMgr()->SendPointsBalance();
 }
 
+namespace
+{
+    uint64 FindAvailableLevel110Boost(uint32 accountId)
+    {
+        QueryResult receipt = LoginDatabase.PQuery(
+            "SELECT distribution_id FROM account_character_boost WHERE account_id=%u "
+            "AND product_id=%u AND state=0 ORDER BY id LIMIT 1",
+            accountId, CharacterService::Level110ProductId);
+        return receipt ? receipt->Fetch()[0].GetUInt64() : 0;
+    }
+
+    bool ValidateLevel110BoostTarget(WorldSession* session, ObjectGuid const& guid)
+    {
+        Player* player = session->GetPlayer();
+        if (!player || player->GetGUID() != guid || !sCharacterService->CanStartLevel110Boost(player) ||
+            !player->GetCanUseDonate() || !sCharacterService->ResolveLevel110BoostSpec(player))
+        {
+            if (player)
+                ChatHandler(session).SendSysMessage(
+                    "Level 110 boost requires the logged-in character to be below level 110, alive and out of combat, travel and battlegrounds.");
+            TC_LOG_INFO(LOG_FILTER_SQL, "FELSORIA_BOOST110_TARGET_REJECTED account=%u", session->GetAccountId());
+            return false;
+        }
+
+        if (LoginDatabase.PQuery("SELECT id FROM account_character_boost WHERE account_id=%u "
+            "AND target_guid=" UI64FMTD " AND state=1 LIMIT 1", session->GetAccountId(), guid.GetCounter()))
+        {
+            ChatHandler(session).SendSysMessage("This character already has a pending boost. No Battle Coins were charged.");
+            return false;
+        }
+
+        ItemPosCountVec rewards;
+        // The equipment code stages each new item in a bag before equipping it.
+        if (!GetBagsFreeSlots(player) ||
+            player->CanStoreNewItem(NULL_BAG, NULL_SLOT, rewards, 137642, 12) != EQUIP_ERR_OK)
+        {
+            ChatHandler(session).SendSysMessage("Free bag space for equipment and Marks of Honor before activating the level 110 boost.");
+            return false;
+        }
+        return true;
+    }
+
+    // Debit and assigned entitlement commit together. An empty receipt after the
+    // commit is not a successful payment. Keep the existing audit row in that transaction.
+    QueryResult BuyLevel110Boost(WorldSession* session, Battlepay::Purchase const& purchase, uint32 realmId,
+        uint32 specializationId)
+    {
+        uint32 const accountId = session->GetAccountId();
+        uint64 const guid = purchase.TargetCharacter.GetCounter();
+        bool const freeOnTest = sWorld->getBoolConfig(CONFIG_DONATE_ON_TESTS);
+        SQLTransaction trans = LoginDatabase.BeginTransaction();
+        if (!freeOnTest)
+            trans->PAppend("UPDATE account SET balans=balans-" UI64FMTD " WHERE id=%u AND balans>=" UI64FMTD
+                " AND NOT EXISTS (SELECT id FROM account_character_boost WHERE account_id=%u"
+                " AND (purchase_id=" UI64FMTD " OR (state=1 AND target_guid=" UI64FMTD ")))",
+                purchase.CurrentPrice, accountId, purchase.CurrentPrice, accountId, purchase.PurchaseID, guid);
+
+        std::string const gate = freeOnTest ? " FROM account WHERE id=" + std::to_string(accountId) +
+            " AND balans>=" + std::to_string(purchase.CurrentPrice) +
+            " AND NOT EXISTS (SELECT id FROM account_character_boost WHERE account_id=" + std::to_string(accountId) +
+            " AND state=1 AND target_guid=" + std::to_string(guid) + ")" : " WHERE ROW_COUNT()=1";
+        trans->PAppend("INSERT INTO account_character_boost"
+            " (account_id,product_id,purchase_id,distribution_id,state,target_guid,specialization_id,choice_id,assigned_at)"
+            " SELECT %u,%u," UI64FMTD "," UI64FMTD ",1," UI64FMTD ",%u,0,NOW()%s",
+            accountId, purchase.ProductID, purchase.PurchaseID, purchase.DistributionId, guid, specializationId,
+            gate.c_str());
+        if (!freeOnTest)
+            trans->PAppend("INSERT INTO account_donate_token_log (accountId,realmId,characterId,`change`,`type`,productId)"
+                " SELECT %u,%u," UI64FMTD ",-" UI64FMTD ",%u,%u WHERE ROW_COUNT()=1",
+                accountId, realmId, guid, purchase.CurrentPrice,
+                uint32(Battlepay::BattlepayCustomType::BattlePayShop), purchase.ProductID);
+        LoginDatabase.DirectCommitTransaction(trans);
+        return LoginDatabase.PQuery("SELECT a.balans FROM account a INNER JOIN account_character_boost b ON b.account_id=a.id"
+            " WHERE a.id=%u AND b.product_id=%u AND b.purchase_id=" UI64FMTD
+            " AND b.distribution_id=" UI64FMTD " AND b.target_guid=" UI64FMTD " AND b.state=1",
+            accountId, purchase.ProductID, purchase.PurchaseID, purchase.DistributionId, guid);
+    }
+}
+
 auto MakePurchase = [](ObjectGuid targetCharacter, uint32 clientToken , uint32 productID, WorldSession* session) -> void
 {
     if (!session || !session->GetBattlePayMgr()->IsAvailable())
@@ -590,6 +670,9 @@ auto MakePurchase = [](ObjectGuid targetCharacter, uint32 clientToken , uint32 p
         return;
 
     auto accountID = session->GetAccountId();
+    bool const level110 = productID == CharacterService::Level110ProductId;
+    if (level110 && targetCharacter.IsEmpty())
+        targetCharacter = player->GetGUID();
 
     Battlepay::Purchase purchase;
     purchase.ProductID = productID;
@@ -598,17 +681,22 @@ auto MakePurchase = [](ObjectGuid targetCharacter, uint32 clientToken , uint32 p
     purchase.Status = Battlepay::UpdateStatus::Loading;
     purchase.DistributionId = mgr->GenerateNewDistributionId();
 
-    auto characterInfo = sWorld->GetCharacterInfo(targetCharacter);
-    if (!characterInfo)
+    if (level110)
     {
-        SendStartPurchaseResponse(session, purchase, Battlepay::Error::PurchaseDenied);
-        return;
+        if (!ValidateLevel110BoostTarget(session, targetCharacter))
+        {
+            SendStartPurchaseResponse(session, purchase, Battlepay::Error::PurchaseDenied);
+            return;
+        }
     }
-
-    if (characterInfo->AccountId != accountID)
+    else
     {
-        SendStartPurchaseResponse(session, purchase, Battlepay::Error::PurchaseDenied);
-        return;
+        auto characterInfo = sWorld->GetCharacterInfo(targetCharacter);
+        if (!characterInfo || characterInfo->AccountId != accountID)
+        {
+            SendStartPurchaseResponse(session, purchase, Battlepay::Error::PurchaseDenied);
+            return;
+        }
     }
 
     if (!sBattlePayDataStore->ProductExist(productID))
@@ -619,25 +707,39 @@ auto MakePurchase = [](ObjectGuid targetCharacter, uint32 clientToken , uint32 p
 
     auto const& product = sBattlePayDataStore->GetProduct(purchase.ProductID);
     purchase.CurrentPrice = product.CurrentPriceFixedPoint;
+    if (level110 && (product.WebsiteType != Battlepay::CharacterBoost || !purchase.CurrentPrice))
+    {
+        TC_LOG_ERROR(LOG_FILTER_SQL, "FELSORIA_BOOST110_INVALID_PRODUCT product=%u", productID);
+        SendStartPurchaseResponse(session, purchase, Battlepay::Error::PurchaseDenied);
+        return;
+    }
 
     mgr->RegisterStartPurchase(purchase);
 
-    auto accountBalance = session->GetBattlePayBalance();
     auto purchaseData = mgr->GetPurchase();
-
-    if (!accountBalance)
+    bool const paidBoostAvailable = level110 && FindAvailableLevel110Boost(accountID);
+    if (level110 && !paidBoostAvailable)
     {
+        QueryResult liveBalance = LoginDatabase.PQuery("SELECT balans FROM account WHERE id=%u", accountID);
+        if (!liveBalance)
+        {
+            SendStartPurchaseResponse(session, *purchaseData, Battlepay::Error::PaymentFailed);
+            return;
+        }
+        session->ChangeBattlePayBalance(liveBalance->Fetch()[0].GetInt64() - session->GetBattlePayBalance());
+        mgr->SendPointsBalance();
+    }
+
+    auto accountBalance = session->GetBattlePayBalance();
+    if (!paidBoostAvailable && (!accountBalance || accountBalance < static_cast<int64>(purchaseData->CurrentPrice)))
+    {
+        if (level110)
+            TC_LOG_INFO(LOG_FILTER_SQL, "FELSORIA_BOOST110_INSUFFICIENT_BALANCE account=%u", accountID);
         SendStartPurchaseResponse(session, *purchaseData, Battlepay::Error::InsufficientBalance);
         return;
     }
 
-    if (accountBalance < static_cast<int64>(purchaseData->CurrentPrice))
-    {
-        SendStartPurchaseResponse(session, *purchaseData, Battlepay::Error::InsufficientBalance);
-        return;
-    }
-
-    if (!product.Items.empty())
+    if (!level110 && !product.Items.empty())
     {
         if (product.Items.size() > GetBagsFreeSlots(player))
         {
@@ -662,20 +764,21 @@ auto MakePurchase = [](ObjectGuid targetCharacter, uint32 clientToken , uint32 p
         }
     }
 
-    for (auto itr : product.Items)
-    {
-        if (mgr->AlreadyOwnProduct(itr.ItemID))
+    if (!level110)
+        for (auto itr : product.Items)
         {
+            if (!mgr->AlreadyOwnProduct(itr.ItemID))
+                continue;
+
             std::ostringstream data;
-            data << sObjectMgr->GetTrinityString(Battlepay::String::YouAlreadyOwnThat, session->GetSessionDbLocaleIndex());;
+            data << sObjectMgr->GetTrinityString(Battlepay::String::YouAlreadyOwnThat, session->GetSessionDbLocaleIndex());
             player->SendCustomMessage(GetCustomMessage(Battlepay::CustomMessage::StoreBuyFailed), data);
             SendStartPurchaseResponse(session, *purchaseData, Battlepay::Error::PurchaseDenied);
             return;
         }
-    }
 
     purchaseData->PurchaseID = mgr->GenerateNewPurchaseID();
-    purchaseData->ServerToken = urand(0, 0xFFFFFFF);
+    purchaseData->ServerToken = urand(1, 0xFFFFFFF);
     //purchaseData->Status = Battlepay::UpdateStatus::Ready; ?
 
     SendStartPurchaseResponse(session, *purchaseData, Battlepay::Error::Ok);
@@ -715,8 +818,6 @@ void WorldSession::HandleBattlePayConfirmPurchase(WorldPackets::BattlePay::Confi
     if (!GetBattlePayMgr()->IsAvailable())
         return;
 
-    packet.ClientCurrentPriceFixedPoint /= Battlepay::g_CurrencyPrecision;
-
     auto purchase = GetBattlePayMgr()->GetPurchase();
     if (!purchase)
         return;
@@ -727,7 +828,11 @@ void WorldSession::HandleBattlePayConfirmPurchase(WorldPackets::BattlePay::Confi
         return;
     }
 
-    if (purchase->ServerToken != packet.ServerToken || !packet.ConfirmPurchase || purchase->CurrentPrice != packet.ClientCurrentPriceFixedPoint)
+    bool const level110 = purchase->ProductID == CharacterService::Level110ProductId;
+    bool const priceMatches = level110 ?
+        packet.ClientCurrentPriceFixedPoint == purchase->CurrentPrice * uint64(Battlepay::g_CurrencyPrecision) :
+        purchase->CurrentPrice == packet.ClientCurrentPriceFixedPoint / Battlepay::g_CurrencyPrecision;
+    if (!purchase->PurchaseID || purchase->ServerToken != packet.ServerToken || !packet.ConfirmPurchase || !priceMatches)
     {
         SendPurchaseUpdate(this, *purchase, Battlepay::Error::PurchaseDenied);
         return;
@@ -741,7 +846,7 @@ void WorldSession::HandleBattlePayConfirmPurchase(WorldPackets::BattlePay::Confi
     }
 
     auto accountBalance = GetBattlePayBalance();
-    if (accountBalance < static_cast<int64>(purchase->CurrentPrice))
+    if (!level110 && accountBalance < static_cast<int64>(purchase->CurrentPrice))
     {
         SendPurchaseUpdate(this, *purchase, Battlepay::Error::PurchaseDenied);
         return;
@@ -762,6 +867,52 @@ void WorldSession::HandleBattlePayConfirmPurchase(WorldPackets::BattlePay::Confi
             SendPurchaseUpdate(this, *purchase, Battlepay::Error::PaymentFailed);
             return;
         }
+    }
+
+    if (level110)
+    {
+        using namespace Battlepay;
+        if (product.WebsiteType != CharacterBoost || !ValidateLevel110BoostTarget(this, purchase->TargetCharacter))
+        {
+            SendPurchaseUpdate(this, *purchase, Error::PurchaseDenied);
+            return;
+        }
+
+        uint32 const specializationId = sCharacterService->ResolveLevel110BoostSpec(player);
+        if (uint64 const existingDistribution = FindAvailableLevel110Boost(GetAccountId()))
+        {
+            if (!GetBattlePayMgr()->AssignDistributionToCharacter(player->GetGUID(), existingDistribution,
+                purchase->ProductID, uint16(specializationId), 0))
+            {
+                SendPurchaseUpdate(this, *purchase, Error::PaymentFailed);
+                return;
+            }
+            SendPurchaseUpdate(this, *purchase, Error::Other);
+            ChatHandler(this).SendSysMessage("Your previously purchased level 110 boost is activating. No Battle Coins were charged.");
+            return;
+        }
+
+        QueryResult receipt = BuyLevel110Boost(this, *purchase, _realmID, specializationId);
+        if (!receipt)
+        {
+            TC_LOG_ERROR(LOG_FILTER_SQL,
+                "FELSORIA_BOOST110_PAYMENT_NOT_CONFIRMED account=%u purchase=" UI64FMTD,
+                GetAccountId(), purchase->PurchaseID);
+            SendPurchaseUpdate(this, *purchase, Error::PaymentFailed);
+            return;
+        }
+
+        ChangeBattlePayBalance(receipt->Fetch()[0].GetInt64() - GetBattlePayBalance());
+        GetBattlePayMgr()->SendPointsBalance();
+        SendPurchaseUpdate(this, *purchase, Error::Other);
+        GetBattlePayMgr()->SendBattlePayDistribution(purchase->ProductID,
+            DistributionStatus::BATTLE_PAY_DIST_STATUS_ADD_TO_PROCESS, purchase->DistributionId, player->GetGUID());
+        TC_LOG_INFO(LOG_FILTER_SQL,
+            "FELSORIA_BOOST110_PURCHASED account=%u guid=" UI64FMTD " purchase=" UI64FMTD,
+            GetAccountId(), player->GetGUID().GetCounter(), purchase->PurchaseID);
+        ChatHandler(this).SendSysMessage("Level 110 boost is activating on this character.");
+        sCharacterService->ApplyPendingBoost(player);
+        return;
     }
 
     if (!product.Items.empty())

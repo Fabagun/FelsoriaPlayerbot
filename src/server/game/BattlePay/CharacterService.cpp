@@ -7,6 +7,7 @@
 #include "SpellMgr.h"
 #include "Player.h"
 #include "WorldSession.h"
+#include "BattlePayMgr.h"
 #include "Chat.h" // FELSORIA_BOOST100_CLAIM_HOTFIX_V1
 #include "ObjectMgr.h"
 #include "Item.h"
@@ -16,6 +17,8 @@
 #include <algorithm>
 extern DB2Storage<CharacterLoadoutEntry> sCharacterLoadoutStore;
 extern DB2Storage<CharacterLoadoutItemEntry> sCharacterLoadoutItemStore;
+
+constexpr uint32 CharacterService::Level110ProductId;
 
 CharacterService* CharacterService::instance()
 {
@@ -195,12 +198,72 @@ namespace
     }
     #include "FelsoriaBoost100.inc"
 
+    void TeleportBoostedHeroClass(Player* player)
+    {
+        bool const deathKnightStart = player->getClass() == CLASS_DEATH_KNIGHT && player->GetMapId() == 609;
+        bool const demonHunterStart = player->getClass() == CLASS_DEMON_HUNTER &&
+            (player->GetMapId() == 1481 || player->GetMapId() == 1494);
+        if (!deathKnightStart && !demonHunterStart)
+            return;
+
+        bool const alliance = player->GetTeamId() == TEAM_ALLIANCE;
+        WorldLocation const destination = alliance ?
+            WorldLocation(0, -8543.563477f, 461.028870f, 104.730820f, 5.350924f) :
+            WorldLocation(1, 1465.133179f, -4416.354492f, 25.454123f, 0.180618f);
+        player->SetHomebind(destination, alliance ? 5390 : 1637);
+        player->TeleportTo(destination);
+    }
+
+    void ConfirmLevel110Boost(Player* player, uint32 accountId, uint64 entitlementId, uint64 distributionId,
+        FelsoriaDynamicLifecycle::Receipt const& saved, uint32 attempt)
+    {
+        WorldSession* session = player->GetSession();
+        if (!session || session->GetAccountId() != accountId)
+            return;
+
+        int const saveStatus = saved->load();
+        if (saveStatus == 1)
+        {
+            LoginDatabase.DirectPExecute("UPDATE account_character_boost SET state=2,completed_at=NOW() "
+                "WHERE id=" UI64FMTD " AND account_id=%u AND state=1", entitlementId, accountId);
+            if (LoginDatabase.PQuery("SELECT id FROM account_character_boost WHERE id=" UI64FMTD
+                " AND account_id=%u AND state=2", entitlementId, accountId))
+            {
+                TeleportBoostedHeroClass(player);
+                session->GetBattlePayMgr()->SendBattlePayDistribution(CharacterService::Level110ProductId,
+                    Battlepay::DistributionStatus::BATTLE_PAY_DIST_STATUS_FINISHED,
+                    distributionId, player->GetGUID());
+                ChatHandler(session).SendSysMessage("Level 110 boost completed.");
+                TC_LOG_INFO(LOG_FILTER_CHARACTER, "FELSORIA_BOOST110_COMPLETE account=%u guid=" UI64FMTD
+                    " entitlement=" UI64FMTD, accountId, player->GetGUID().GetCounter(), entitlementId);
+                return;
+            }
+        }
+
+        if (saveStatus >= 0 && attempt < 120)
+        {
+            player->AddDelayedEvent(500, [player, accountId, entitlementId, distributionId, saved, attempt]()
+            {
+                ConfirmLevel110Boost(player, accountId, entitlementId, distributionId, saved, attempt + 1);
+            });
+            return;
+        }
+
+        TC_LOG_ERROR(LOG_FILTER_CHARACTER,
+            "FELSORIA_BOOST110_SAVE_NOT_CONFIRMED account=%u entitlement=" UI64FMTD " status=%d",
+            accountId, entitlementId, saveStatus);
+        ChatHandler(session).SendSysMessage(
+            "Level 110 boost completion could not be confirmed. Report this message before purchasing another boost.");
+    }
+
     void FinishCharacterBoostGear(
         Player* player,
         uint32 accountId,
         uint64 characterGuid,
         uint64 entitlementId,
         uint32 specializationId,
+        uint32 productId,
+        uint64 distributionId,
         uint32 attempt)
     {
         if (!player || !player->IsInWorld() || !player->GetSession())
@@ -223,11 +286,11 @@ namespace
 
             player->AddDelayedEvent(250,
                 [player, accountId, characterGuid, entitlementId,
-                 specializationId, attempt]()
+                 specializationId, productId, distributionId, attempt]()
                 {
                     FinishCharacterBoostGear(
                         player, accountId, characterGuid,
-                        entitlementId, specializationId, attempt + 1);
+                        entitlementId, specializationId, productId, distributionId, attempt + 1);
                 });
             return;
         }
@@ -253,8 +316,18 @@ namespace
         player->UpdateAllStats();
         player->SetFullHealth();
 
-        // Complementary Legion boost reward: 12 Marks of Honor.
-        // Character boost reward: 30,000 gold.
+        // Grant gold only after the Marks of Honor fit in inventory.
+        static uint32 const MarkOfHonorItemId = 137642;
+        static uint32 const MarkOfHonorCount = 12;
+        if (!player->AddItem(MarkOfHonorItemId, MarkOfHonorCount))
+        {
+            TC_LOG_ERROR(LOG_FILTER_CHARACTER,
+                "CHARACTER_BOOST_MARK_OF_HONOR_FAILED account=%u guid=" UI64FMTD
+                " entitlement=" UI64FMTD,
+                accountId, characterGuid, entitlementId);
+            return;
+        }
+
         static int64 const BoostGold = 30000LL * GOLD;
         player->ModifyMoney(BoostGold);
 
@@ -266,46 +339,8 @@ namespace
             characterGuid,
             entitlementId,
             uint64(BoostGold));
-        static uint32 const MarkOfHonorItemId = 137642;
-        static uint32 const MarkOfHonorCount = 12;
-
-        if (!player->AddItem(MarkOfHonorItemId, MarkOfHonorCount))
-        {
-            TC_LOG_ERROR(LOG_FILTER_CHARACTER,
-                "CHARACTER_BOOST_MARK_OF_HONOR_FAILED account=%u guid=" UI64FMTD
-                " entitlement=" UI64FMTD,
-                accountId, characterGuid, entitlementId);
-            return;
-        }
-
-        // Move boosted hero classes out of unfinished starting scenarios.
-        bool const deathKnightStart =
-            player->getClass() == CLASS_DEATH_KNIGHT &&
-            player->GetMapId() == 609;
-
-        bool const demonHunterStart =
-            player->getClass() == CLASS_DEMON_HUNTER &&
-            (player->GetMapId() == 1481 || player->GetMapId() == 1494);
-
-        if (deathKnightStart || demonHunterStart)
-        {
-            if (player->GetTeamId() == TEAM_ALLIANCE)
-            {
-                WorldLocation const destination(
-                    0, -8543.563477f, 461.028870f, 104.730820f, 5.350924f);
-
-                player->SetHomebind(destination, 5390);
-                player->TeleportTo(destination);
-            }
-            else
-            {
-                WorldLocation const destination(
-                    1, 1465.133179f, -4416.354492f, 25.454123f, 0.180618f);
-
-                player->SetHomebind(destination, 1637);
-                player->TeleportTo(destination);
-            }
-        }
+        if (productId != CharacterService::Level110ProductId)
+            TeleportBoostedHeroClass(player);
 
         // The boost skips the Demon Hunter starting-zone finale.
         // Persist the faction-specific terminal quest so Legion-intro phasing
@@ -332,6 +367,17 @@ namespace
             }
         }
 
+        if (productId == CharacterService::Level110ProductId)
+        {
+            auto const saved = std::make_shared<std::atomic<int>>(0);
+            player->SaveToDB(false, 0, SQLTransaction(), saved);
+            player->AddDelayedEvent(250, [player, accountId, entitlementId, distributionId, saved]()
+            {
+                ConfirmLevel110Boost(player, accountId, entitlementId, distributionId, saved, 1);
+            });
+            return;
+        }
+
         player->SaveToDB();
 
         // Consume the entitlement only after every required operation succeeded.
@@ -348,6 +394,33 @@ namespace
     }
 }
 
+bool CharacterService::CanStartLevel110Boost(Player* player) const
+{
+    return player && player->GetSession() && !player->GetSession()->IsAccountBotSession() &&
+        !player->GetSession()->IsBotSession() &&
+        !player->IsPlayerBot() && player->GetSession()->GetPlayer() == player &&
+        player->getLevel() < 110 && player->IsInWorld() && player->isAlive() &&
+        !player->IsBeingTeleported() && !player->isInCombat() && !player->InBattleground() &&
+        !player->GetTransport() && !player->GetVehicleBase() && !player->isInFlight() &&
+        player->IsSettingFinish();
+}
+
+uint32 CharacterService::ResolveLevel110BoostSpec(Player const* player) const
+{
+    uint32 const currentSpec = player->GetSpecializationId();
+    uint32 const primarySpec = player->GetPrimarySpecialization();
+    uint32 fallbackSpec = 0;
+    for (uint32 i = 0; i < MAX_SPECIALIZATIONS; ++i)
+        if (ChrSpecializationEntry const* spec = sDB2Manager.GetChrSpecializationByIndex(player->getClass(), i))
+        {
+            if (spec->ID == currentSpec)
+                return currentSpec;
+            if (!fallbackSpec || spec->ID == primarySpec)
+                fallbackSpec = spec->ID;
+        }
+    return fallbackSpec;
+}
+
 void CharacterService::ApplyPendingBoost(Player* player)
 {
     if (!player || !player->GetSession() || player->GetSession()->IsBotSession())
@@ -356,7 +429,7 @@ void CharacterService::ApplyPendingBoost(Player* player)
     uint32 const accountId = player->GetSession()->GetAccountId();
     uint64 const characterGuid = player->GetGUID().GetCounter();
 
-    // ApplyPendingBoost runs once at login. Repair old boosts by entitlement, not level.
+    // Repair old Demon Hunter boosts by entitlement, including during login recovery.
     if (player->getClass() == CLASS_DEMON_HUNTER)
     {
         QueryResult completedBoost = LoginDatabase.PQuery(
@@ -375,7 +448,7 @@ void CharacterService::ApplyPendingBoost(Player* player)
     }
 
     QueryResult result = LoginDatabase.PQuery(
-        "SELECT id, specialization_id, state, product_id "
+        "SELECT id, specialization_id, state, product_id, distribution_id "
         "FROM account_character_boost "
         "WHERE account_id = %u AND target_guid = " UI64FMTD " "
         "AND state = 1 "
@@ -387,8 +460,13 @@ void CharacterService::ApplyPendingBoost(Player* player)
 
     Field* fields = result->Fetch();
     uint64 const entitlementId = fields[0].GetUInt64();
-    uint32 const specializationId = fields[1].GetUInt32();
+    uint32 specializationId = fields[1].GetUInt32();
     uint8 const previousState = fields[2].GetUInt8();
+    uint32 const productId = fields[3].GetUInt32();
+    uint64 const distributionId = fields[4].GetUInt64();
+
+    if (!specializationId && productId == Level110ProductId)
+        specializationId = ResolveLevel110BoostSpec(player);
 
     ChrSpecializationEntry const* selectedSpec = nullptr;
     uint32 selectedIndex = MAX_SPECIALIZATIONS;
@@ -416,7 +494,7 @@ void CharacterService::ApplyPendingBoost(Player* player)
         return;
     }
 
-    if (fields[3].GetUInt32() == 100) // FELSORIA_LEVEL100_BOOST_P25
+    if (productId == 100) // FELSORIA_LEVEL100_BOOST_P25
     {
         if (player->FelsoriaBoost100InProgress)
         {
@@ -449,11 +527,11 @@ void CharacterService::ApplyPendingBoost(Player* player)
         specializationId, selectedIndex);
 
     player->AddDelayedEvent(250,
-        [player, accountId, characterGuid, entitlementId, specializationId]()
+        [player, accountId, characterGuid, entitlementId, specializationId, productId, distributionId]()
         {
             FinishCharacterBoostGear(
                 player, accountId, characterGuid,
-                entitlementId, specializationId, 1);
+                entitlementId, specializationId, productId, distributionId, 1);
         });
 }
 
