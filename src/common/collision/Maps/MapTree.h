@@ -89,7 +89,7 @@ namespace VMAP
             bool LoadMapTile(uint32 tileX, uint32 tileY, VMapManager2* vm);
             void UnloadMapTile(uint32 tileX, uint32 tileY, VMapManager2* vm);
             uint32 numLoadedTiles() const { return uint32(iLoadedTiles.size()); }
-            void getModelInstances(ModelInstance* &models, uint32 &count);
+            void getModelInstances(ModelInstance const*& models, uint32& count) const;
 
         private:
             StaticMapTree(StaticMapTree const& right) = delete;

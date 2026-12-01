@@ -109,8 +109,9 @@ public:
         uint32 const productId = fields[0].GetUInt32();
         uint64 const distributionId = fields[1].GetUInt64();
 
-        uint32 const specializationId = productId == CharacterService::Level110ProductId ?
-            sCharacterService->ResolveLevel110BoostSpec(player) : player->GetSpecializationId();
+        uint32 const boostLevel = CharacterService::GetBoostLevel(productId);
+        uint32 const specializationId = boostLevel ?
+            sCharacterService->ResolveLevelBoostSpec(player) : player->GetSpecializationId();
         ChrSpecializationEntry const* specialization = sChrSpecializationStore.LookupEntry(specializationId);
         if (!specialization || specialization->ClassID != player->getClass())
         {
@@ -138,8 +139,8 @@ public:
             return false;
         }
 
-        if (productId == CharacterService::Level110ProductId)
-            chatHandler->SendSysMessage("Level 110 boost is activating on this character.");
+        if (boostLevel)
+            chatHandler->PSendSysMessage("Level %u boost is activating on this character.", boostLevel);
         else
             chatHandler->SendSysMessage(
                 "Character boost assigned. Log out to the character selection screen, then log back into this character.");

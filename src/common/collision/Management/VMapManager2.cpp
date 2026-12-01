@@ -44,33 +44,35 @@ namespace VMAP
 
     VMapManager2::~VMapManager2()
     {
-        for (auto i = iInstanceMapTrees.begin(); i != iInstanceMapTrees.end(); ++i)
-            delete i->second;
+        iInstanceMapTrees.clear();
 
         for (auto i = iLoadedModelFiles.begin(); i != iLoadedModelFiles.end(); ++i)
             delete i->second.getModel();
     }
 
-    InstanceTreeMap::const_iterator VMapManager2::GetMapTree(uint32 mapId) const
+    VMapManager2::MapTreeSlot* VMapManager2::FindMapTreeSlot(uint32 mapId) const
     {
-        // return the iterator if found or end() if not found/NULL
-        auto itr = iInstanceMapTrees.find(mapId);
-        if (itr != iInstanceMapTrees.cend() && !itr->second)
-            itr = iInstanceMapTrees.cend();
+        MapTreeReadLock guard(MapTreeRegistryLock);
+        auto slot = iInstanceMapTrees.find(mapId);
+        return slot != iInstanceMapTrees.end() ? slot->second.get() : nullptr;
+    }
 
-        return itr;
+    VMapManager2::LockedMapTree::LockedMapTree(MapTreeSlot const* slot)
+        : _lock(slot ? MapTreeReadLock(slot->Mutex) : MapTreeReadLock()), _slot(slot)
+    {
+    }
+
+    VMapManager2::LockedMapTree VMapManager2::ReadMapTree(uint32 mapId) const
+    {
+        return LockedMapTree(FindMapTreeSlot(mapId));
     }
 
     void VMapManager2::InitializeThreadUnsafe(std::unordered_map<uint32, std::vector<uint32>> const& mapData)
     {
-        // the caller must pass the list of all mapIds that will be used in the VMapManager2 lifetime
-        // iChildMapData = mapData;
-        for (std::pair<uint32 const, std::vector<uint32>> const& mapId : mapData)
-        {
-            iInstanceMapTrees.insert(InstanceTreeMap::value_type(mapId.first, nullptr));
-            // for (uint32 childMapId : mapId.second)
-                // iParentMapData[childMapId] = mapId.first;
-        }
+        std::lock_guard<MapTreeMutex> guard(MapTreeRegistryLock);
+        // The caller supplies the map IDs that the world server will use.
+        for (auto const& map : mapData)
+            iInstanceMapTrees.emplace(map.first, std::unique_ptr<MapTreeSlot>(new MapTreeSlot));
 
         thread_safe_environment = false;
     }
@@ -120,29 +122,30 @@ namespace VMAP
     // load one tile (internal use only)
     bool VMapManager2::loadSingleMap(uint32 mapId, const std::string& basePath, uint32 tileX, uint32 tileY)
     {
-        auto instanceTree = iInstanceMapTrees.find(mapId);
-        if (instanceTree == iInstanceMapTrees.end())
+        MapTreeSlot* slot = FindMapTreeSlot(mapId);
+        if (!slot)
         {
-            if (thread_safe_environment)
-                instanceTree = iInstanceMapTrees.insert(InstanceTreeMap::value_type(mapId, nullptr)).first;
-            else
-                ASSERT(false, "Invalid mapId %u tile [%u, %u] passed to VMapManager2 after startup in thread unsafe environment",
-                mapId, tileX, tileY);
-        }
-
-        if (!instanceTree->second)
-        {
-            std::string mapFileName = getMapFileName(mapId);
-            StaticMapTree* newTree = new StaticMapTree(mapId, basePath);
-            if (!newTree->InitMap(mapFileName))
+            std::lock_guard<MapTreeMutex> guard(MapTreeRegistryLock);
+            auto entry = iInstanceMapTrees.find(mapId);
+            if (entry == iInstanceMapTrees.end())
             {
-                delete newTree;
-                return false;
+                ASSERT(thread_safe_environment, "Invalid mapId %u tile [%u, %u] passed to VMapManager2 after startup in thread unsafe environment",
+                    mapId, tileX, tileY);
+                entry = iInstanceMapTrees.emplace(mapId, std::unique_ptr<MapTreeSlot>(new MapTreeSlot)).first;
             }
-            instanceTree->second = newTree;
+            slot = entry->second.get();
         }
 
-        return instanceTree->second->LoadMapTile(tileX, tileY, this);
+        std::lock_guard<MapTreeMutex> guard(slot->Mutex);
+        if (!slot->Tree)
+        {
+            std::unique_ptr<StaticMapTree> tree(new StaticMapTree(mapId, basePath));
+            if (!tree->InitMap(getMapFileName(mapId)))
+                return false;
+            slot->Tree = std::move(tree);
+        }
+
+        return slot->Tree->LoadMapTile(tileX, tileY, this);
     }
 
     void VMapManager2::unloadMap(unsigned int mapId, int x, int y)
@@ -157,15 +160,16 @@ namespace VMAP
 
     void VMapManager2::unloadSingleMap(uint32 mapId, int x, int y)
     {
-        auto instanceTree = iInstanceMapTrees.find(mapId);
-        if (instanceTree != iInstanceMapTrees.end() && instanceTree->second)
+        MapTreeSlot* slot = FindMapTreeSlot(mapId);
+        if (!slot)
+            return;
+
+        std::lock_guard<MapTreeMutex> guard(slot->Mutex);
+        if (slot->Tree)
         {
-            instanceTree->second->UnloadMapTile(x, y, this);
-            if (instanceTree->second->numLoadedTiles() == 0)
-            {
-                delete instanceTree->second;
-                instanceTree->second = nullptr;
-            }
+            slot->Tree->UnloadMapTile(x, y, this);
+            if (slot->Tree->numLoadedTiles() == 0)
+                slot->Tree.reset();
         }
     }
 
@@ -181,15 +185,16 @@ namespace VMAP
 
     void VMapManager2::unloadSingleMap(uint32 mapId)
     {
-        auto instanceTree = iInstanceMapTrees.find(mapId);
-        if (instanceTree != iInstanceMapTrees.end() && instanceTree->second)
+        MapTreeSlot* slot = FindMapTreeSlot(mapId);
+        if (!slot)
+            return;
+
+        std::lock_guard<MapTreeMutex> guard(slot->Mutex);
+        if (slot->Tree)
         {
-            instanceTree->second->UnloadMap(this);
-            if (instanceTree->second->numLoadedTiles() == 0)
-            {
-                delete instanceTree->second;
-                instanceTree->second = nullptr;
-            }
+            slot->Tree->UnloadMap(this);
+            if (slot->Tree->numLoadedTiles() == 0)
+                slot->Tree.reset();
         }
     }
 
@@ -202,13 +207,13 @@ namespace VMAP
             return isInLineOfSight(mapId, x1, y1, z1, x2, y2, z2);
         if (!isLineOfSightCalcEnabled() || IsVMAPDisabledForPtr(mapId, VMAP_DISABLE_LOS))
             return false;
-        auto instanceTree = GetMapTree(mapId);
-        if (instanceTree == iInstanceMapTrees.end() || !instanceTree->second)
+        auto tree = ReadMapTree(mapId);
+        if (!tree)
             return false;
         Vector3 pos1 = convertPositionToInternalRep(x1, y1, z1);
         Vector3 pos2 = convertPositionToInternalRep(x2, y2, z2);
         char const* boundary = grave == 0 ? "Bfg_Lighthouse_Collision.wmo" : "Bfg_Mine_Collision.wmo";
-        return instanceTree->second->isInLineOfSight(pos1, pos2, boundary);
+        return tree->isInLineOfSight(pos1, pos2, boundary);
     }
 
     bool VMapManager2::isInLineOfSight(unsigned int mapId, float x1, float y1, float z1, float x2, float y2, float z2)
@@ -216,13 +221,13 @@ namespace VMAP
         if (!isLineOfSightCalcEnabled() || IsVMAPDisabledForPtr(mapId, VMAP_DISABLE_LOS))
             return true;
 
-        auto instanceTree = GetMapTree(mapId);
-        if (instanceTree != iInstanceMapTrees.end())
+        auto tree = ReadMapTree(mapId);
+        if (tree)
         {
             Vector3 pos1 = convertPositionToInternalRep(x1, y1, z1);
             Vector3 pos2 = convertPositionToInternalRep(x2, y2, z2);
             if (pos1 != pos2)
-                return instanceTree->second->isInLineOfSight(pos1, pos2);
+                return tree->isInLineOfSight(pos1, pos2);
         }
 
         return true;
@@ -236,13 +241,13 @@ namespace VMAP
     {
         if (isLineOfSightCalcEnabled() && !IsVMAPDisabledForPtr(mapId, VMAP_DISABLE_LOS))
         {
-            auto instanceTree = GetMapTree(mapId);
-            if (instanceTree != iInstanceMapTrees.end())
+            auto tree = ReadMapTree(mapId);
+            if (tree)
             {
                 Vector3 pos1 = convertPositionToInternalRep(x1, y1, z1);
                 Vector3 pos2 = convertPositionToInternalRep(x2, y2, z2);
                 Vector3 resultPos;
-                bool result = instanceTree->second->getObjectHitPos(pos1, pos2, resultPos, modifyDist);
+                bool result = tree->getObjectHitPos(pos1, pos2, resultPos, modifyDist);
                 resultPos = convertPositionToInternalRep(resultPos.x, resultPos.y, resultPos.z);
                 rx = resultPos.x;
                 ry = resultPos.y;
@@ -266,11 +271,11 @@ namespace VMAP
     {
         if (isHeightCalcEnabled() && !IsVMAPDisabledForPtr(mapId, VMAP_DISABLE_HEIGHT))
         {
-            auto instanceTree = GetMapTree(mapId);
-            if (instanceTree != iInstanceMapTrees.end())
+            auto tree = ReadMapTree(mapId);
+            if (tree)
             {
                 Vector3 pos = convertPositionToInternalRep(x, y, z);
-                float height = instanceTree->second->getHeight(pos, maxSearchDist);
+                float height = tree->getHeight(pos, maxSearchDist);
                 if (!(height < G3D::finf()))
                     return height = VMAP_INVALID_HEIGHT_VALUE; // No height
 
@@ -285,11 +290,11 @@ namespace VMAP
     {
         if (!IsVMAPDisabledForPtr(mapId, VMAP_DISABLE_AREAFLAG))
         {
-            auto instanceTree = GetMapTree(mapId);
-            if (instanceTree != iInstanceMapTrees.end())
+            auto tree = ReadMapTree(mapId);
+            if (tree)
             {
                 Vector3 pos = convertPositionToInternalRep(x, y, z);
-                bool result = instanceTree->second->getAreaInfo(pos, flags, adtId, rootId, groupId);
+                bool result = tree->getAreaInfo(pos, flags, adtId, rootId, groupId);
                 // z is not touched by convertPositionToInternalRep(), so just copy
                 z = pos.z;
                 return result;
@@ -303,12 +308,12 @@ namespace VMAP
     {
         if (!IsVMAPDisabledForPtr(mapId, VMAP_DISABLE_LIQUIDSTATUS))
         {
-            auto instanceTree = GetMapTree(mapId);
-            if (instanceTree != iInstanceMapTrees.end())
+            auto tree = ReadMapTree(mapId);
+            if (tree)
             {
                 LocationInfo info;
                 Vector3 pos = convertPositionToInternalRep(x, y, z);
-                if (instanceTree->second->GetLocationInfo(pos, info))
+                if (tree->GetLocationInfo(pos, info))
                 {
                     floor = info.ground_Z;
                     ASSERT(floor < std::numeric_limits<float>::max());
@@ -371,11 +376,6 @@ namespace VMAP
     bool VMapManager2::existsMap(const char* basePath, unsigned int mapId, int x, int y)
     {
         return StaticMapTree::CanLoadMap(std::string(basePath), mapId, x, y, this);
-    }
-
-    void VMapManager2::getInstanceMapTree(InstanceTreeMap &instanceMapTree)
-    {
-        instanceMapTree = iInstanceMapTrees;
     }
 
     int32 VMapManager2::getParentMapId(uint32 mapId) const

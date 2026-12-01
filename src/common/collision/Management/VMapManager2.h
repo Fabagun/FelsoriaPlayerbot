@@ -19,6 +19,9 @@
 #ifndef _VMAPMANAGER2_H
 #define _VMAPMANAGER2_H
 
+#include <boost/thread/locks.hpp>
+#include <boost/thread/shared_mutex.hpp>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 #include "Define.h"
@@ -64,7 +67,6 @@ namespace VMAP
             int iRefCount;
     };
 
-    typedef std::unordered_map<uint32, StaticMapTree*> InstanceTreeMap;
     typedef std::unordered_map<std::string, ManagedModel> ModelFileMap;
 
     enum DisableTypes
@@ -77,10 +79,25 @@ namespace VMAP
 
     class VMapManager2 : public IVMapManager
     {
+        private:
+            using MapTreeMutex = boost::shared_mutex;
+            using MapTreeReadLock = boost::shared_lock<MapTreeMutex>;
+
+            struct MapTreeSlot
+            {
+                mutable MapTreeMutex Mutex;
+                std::unique_ptr<StaticMapTree> Tree;
+            };
+
+            // Slots remain valid until shutdown, even when their trees are unloaded.
+            // Release the registry lock before taking a slot lock. A slot writer
+            // can then take LoadedModelFilesLock while loading or releasing models.
+            mutable MapTreeMutex MapTreeRegistryLock;
+            std::unordered_map<uint32, std::unique_ptr<MapTreeSlot>> iInstanceMapTrees;
+            MapTreeSlot* FindMapTreeSlot(uint32 mapId) const;
+
         protected:
-            // Tree to check collision
             ModelFileMap iLoadedModelFiles;
-            InstanceTreeMap iInstanceMapTrees;
             std::unordered_map<uint32, std::vector<uint32>> iChildMapData;
             std::unordered_map<uint32, uint32> iParentMapData;
             bool thread_safe_environment;
@@ -90,9 +107,20 @@ namespace VMAP
             static uint32 GetLiquidFlagsDummy(uint32) { return 0; }
             static bool IsVMAPDisabledForDummy(uint32 /*entry*/, uint8 /*flags*/) { return false; }
 
-            InstanceTreeMap::const_iterator GetMapTree(uint32 mapId) const;
-
         public:
+            class LockedMapTree
+            {
+                friend class VMapManager2;
+                explicit LockedMapTree(MapTreeSlot const* slot);
+
+                MapTreeReadLock _lock;
+                MapTreeSlot const* _slot;
+
+            public:
+                explicit operator bool() const { return operator->() != nullptr; }
+                StaticMapTree const* operator->() const { return _lock.owns_lock() ? _slot->Tree.get() : nullptr; }
+            };
+
             // public for debug
             G3D::Vector3 convertPositionToInternalRep(float x, float y, float z) const;
             static std::string getMapFileName(unsigned int mapId);
@@ -135,7 +163,7 @@ namespace VMAP
             }
             virtual bool existsMap(const char* basePath, unsigned int mapId, int x, int y) override;
 
-            void getInstanceMapTree(InstanceTreeMap &instanceMapTree);
+            LockedMapTree ReadMapTree(uint32 mapId) const;
 
             int32 getParentMapId(uint32 mapId) const;
 

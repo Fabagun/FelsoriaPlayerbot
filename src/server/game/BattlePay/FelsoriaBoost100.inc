@@ -153,30 +153,42 @@ void FelsoriaMailBoostItem(Player* player, Item* item, SQLTransaction& trans, bo
 void FelsoriaBoostCapital(Player* player);
 
 void FelsoriaConfirmBoost100(Player* player, uint32 accountId, uint64 guid,
-    uint64 entitlementId, uint32 attempt)
+    uint64 entitlementId, uint64 distributionId, uint32 attempt)
 {
-    if (!player || !player->GetSession() || player->GetSession()->GetAccountId() != accountId ||
-        player->GetGUID().GetCounter() != guid)
+    WorldSession* session = player->GetSession();
+    if (!session || session->GetAccountId() != accountId || player->GetGUID().GetCounter() != guid)
         return;
-    QueryResult saved=CharacterDatabase.PQuery("SELECT entitlement_id FROM felsoria_boost100_completed "
-        "WHERE entitlement_id=" UI64FMTD " AND guid=" UI64FMTD " AND account_id=%u",entitlementId,guid,accountId);
-    if (!saved)
+
+    if (sCharacterService->HasLevel100BoostReceipt(accountId, guid, entitlementId))
     {
-        if (attempt < 120)
-            player->AddDelayedEvent(500,[player,accountId,guid,entitlementId,attempt]()
-            { FelsoriaConfirmBoost100(player,accountId,guid,entitlementId,attempt+1); });
-        else
+        LoginDatabase.DirectPExecute("UPDATE account_character_boost SET state=2,completed_at=NOW() "
+            "WHERE id=" UI64FMTD " AND account_id=%u AND product_id=%u AND state=1",
+            entitlementId, accountId, CharacterService::Level100ProductId);
+        if (LoginDatabase.PQuery("SELECT id FROM account_character_boost WHERE id=" UI64FMTD
+            " AND account_id=%u AND product_id=%u AND state=2",
+            entitlementId, accountId, CharacterService::Level100ProductId))
         {
-            TC_LOG_ERROR(LOG_FILTER_CHARACTER,"FELSORIA_BOOST100_SAVE_NOT_CONFIRMED account=%u guid=" UI64FMTD,accountId,guid);
-            ChatHandler(player->GetSession()).SendSysMessage("Boost 100: save not confirmed. Relog and report this message; do not purchase another boost.");
+            player->FelsoriaBoost100InProgress = false;
+            session->GetBattlePayMgr()->SendBattlePayDistribution(CharacterService::Level100ProductId,
+                Battlepay::DistributionStatus::BATTLE_PAY_DIST_STATUS_FINISHED, distributionId, player->GetGUID());
+            FelsoriaBoostCapital(player);
+            ChatHandler(session).SendSysMessage("Boost 100 completed and saved: level 100, equipment, four bags and 10,000 gold.");
+            TC_LOG_INFO(LOG_FILTER_CHARACTER, "FELSORIA_BOOST100_COMPLETED account=%u guid=" UI64FMTD, accountId, guid);
+            return;
         }
+    }
+
+    if (attempt < 120)
+    {
+        player->AddDelayedEvent(500, [player, accountId, guid, entitlementId, distributionId, attempt]()
+        {
+            FelsoriaConfirmBoost100(player, accountId, guid, entitlementId, distributionId, attempt + 1);
+        });
         return;
     }
-    LoginDatabase.PExecute("UPDATE account_character_boost SET state=2,completed_at=NOW() WHERE id=" UI64FMTD
-        " AND account_id=%u AND product_id=100 AND state=1",entitlementId,accountId);
-    FelsoriaBoostCapital(player);
-    ChatHandler(player->GetSession()).SendSysMessage("Boost 100 completed and saved: level 100, equipment, four bags and 10,000 gold.");
-    TC_LOG_INFO(LOG_FILTER_CHARACTER,"FELSORIA_BOOST100_COMPLETED account=%u guid=" UI64FMTD,accountId,guid);
+
+    TC_LOG_ERROR(LOG_FILTER_CHARACTER, "FELSORIA_BOOST100_SAVE_NOT_CONFIRMED account=%u guid=" UI64FMTD, accountId, guid);
+    FelsoriaBoost100Failure(player, "Boost 100: save could not be confirmed. Report this message before buying another boost.");
 }
 
 void FelsoriaBoostCapital(Player* player)
@@ -189,7 +201,7 @@ void FelsoriaBoostCapital(Player* player)
 }
 
 void ApplyFelsoriaLevel100Boost(Player* player, uint32 accountId, uint64 guid,
-    uint64 entitlementId, uint32 specId, uint32 specIndex, uint32 attempt)
+    uint64 entitlementId, uint64 distributionId, uint32 specId, uint32 specIndex, uint32 attempt)
 {
     if (!player || !player->GetSession() || player->GetSession()->IsBotSession() ||
         player->GetSession()->GetAccountId() != accountId || player->GetGUID().GetCounter() != guid)
@@ -198,32 +210,29 @@ void ApplyFelsoriaLevel100Boost(Player* player, uint32 accountId, uint64 guid,
         player->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CASTING))
     {
         if (attempt < 120)
-            player->AddDelayedEvent(500, [player,accountId,guid,entitlementId,specId,specIndex,attempt]()
-            { ApplyFelsoriaLevel100Boost(player,accountId,guid,entitlementId,specId,specIndex,attempt+1); });
-        else FelsoriaBoost100Failure(player,"Boost 100: login/reset/teleport/cast did not finish in 60 seconds. Once ready, use .boost retry.");
+            player->AddDelayedEvent(500, [player, accountId, guid, entitlementId, distributionId, specId, specIndex, attempt]()
+            {
+                ApplyFelsoriaLevel100Boost(player, accountId, guid, entitlementId, distributionId, specId, specIndex, attempt + 1);
+            });
+        else FelsoriaBoost100Failure(player,"Boost 100: login/reset/teleport/cast did not finish in 60 seconds. Once ready, confirm this boost again in the shop.");
         return;
     }
-    if (!CharacterDatabase.Query("SELECT version FROM felsoria_boost100_schema WHERE id=1 AND version=1"))
+    if (!sCharacterService->HasLevel100BoostSchema())
     {
         FelsoriaBoost100Failure(player,"Boost 100: characters SQL/schema version 1 is missing. Purchase preserved.");
         TC_LOG_ERROR(LOG_FILTER_CHARACTER,"FELSORIA_BOOST100_CHARACTER_SQL_NOT_INSTALLED");
         return;
     }
-    QueryResult completed = CharacterDatabase.PQuery(
-        "SELECT entitlement_id FROM felsoria_boost100_completed WHERE entitlement_id=" UI64FMTD
-        " AND guid=" UI64FMTD " AND account_id=%u", entitlementId,guid,accountId);
-    if (completed)
+    if (sCharacterService->HasLevel100BoostReceipt(accountId, guid, entitlementId))
     {
-        LoginDatabase.PExecute("UPDATE account_character_boost SET state=2,completed_at=NOW() "
-            "WHERE id=" UI64FMTD " AND account_id=%u AND product_id=100 AND state=1",entitlementId,accountId);
-        FelsoriaBoostCapital(player);
-        return; // Character rewards and completion marker were saved in one transaction.
+        FelsoriaConfirmBoost100(player, accountId, guid, entitlementId, distributionId, 1);
+        return; // The character transaction already saved all rewards.
     }
     if (player->getLevel() >= 100 || !player->isAlive() || player->isInCombat() || player->GetTransport() ||
         player->GetMap()->IsDungeon() || player->GetBattleground())
     {
         ChatHandler(player->GetSession()).PSendSysMessage("Boost 100 eligibility: level=%u alive=%u combat=%u transport=%u dungeon=%u battleground=%u.", uint32(player->getLevel()), uint32(player->isAlive()), uint32(player->isInCombat()), uint32(player->GetTransport()!=nullptr), uint32(player->GetMap()->IsDungeon()), uint32(player->GetBattleground()!=nullptr));
-        FelsoriaBoost100Failure(player,"Boost 100: not eligible at the current location/state. Purchase preserved. Once ready, use .boost retry.");
+        FelsoriaBoost100Failure(player,"Boost 100: not eligible at the current location/state. Purchase preserved. Once ready, confirm this boost again in the shop.");
         TC_LOG_ERROR(LOG_FILTER_CHARACTER,"FELSORIA_BOOST100_NOT_ELIGIBLE account=%u guid=" UI64FMTD,accountId,guid);
         return;
     }
@@ -265,7 +274,7 @@ void ApplyFelsoriaLevel100Boost(Player* player, uint32 accountId, uint64 guid,
     if (!player->GetQuestRewardStatus(effectiveIntro) && player->GetQuestStatus(effectiveIntro) == QUEST_STATUS_NONE &&
         player->FindQuestSlot(0) >= MAX_QUEST_LOG_SIZE)
     {
-        FelsoriaBoost100Failure(player,"Boost 100: quest log is full. Free one slot and use .boost retry.");
+        FelsoriaBoost100Failure(player,"Boost 100: quest log is full. Free one slot and confirm this boost again in the shop.");
         return;
     }
     std::vector<FelsoriaBoostItem> grants;
@@ -393,6 +402,8 @@ void ApplyFelsoriaLevel100Boost(Player* player, uint32 accountId, uint64 guid,
     player->UpdateAllStats();
     player->SetFullHealth();
     player->SaveToDB(false,entitlementId,trans);
-    player->AddDelayedEvent(500,[player,accountId,guid,entitlementId]()
-    { FelsoriaConfirmBoost100(player,accountId,guid,entitlementId,1); });
+    player->AddDelayedEvent(500, [player, accountId, guid, entitlementId, distributionId]()
+    {
+        FelsoriaConfirmBoost100(player, accountId, guid, entitlementId, distributionId, 1);
+    });
 }
