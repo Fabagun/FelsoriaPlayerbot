@@ -506,7 +506,7 @@ namespace VMAP
         iLoadedTiles.erase(tile);
     }
 
-    void StaticMapTree::getModelInstances(ModelInstance* &models, uint32 &count)
+    void StaticMapTree::getModelInstances(ModelInstance const*& models, uint32& count) const
     {
         models = iTreeValues;
         count = iNTreeValues;

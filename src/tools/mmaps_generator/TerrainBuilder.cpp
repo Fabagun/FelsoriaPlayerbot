@@ -626,8 +626,8 @@ namespace MMAP
     /**************************************************************************/
     bool TerrainBuilder::loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData &meshData)
     {
-        IVMapManager* vmapManager = new VMapManager2();
-        int result = vmapManager->loadMap("vmaps", mapID, tileX, tileY);
+        VMapManager2 vmapManager;
+        int result = vmapManager.loadMap("vmaps", mapID, tileX, tileY);
         bool retval = false;
 
         do
@@ -635,15 +635,13 @@ namespace MMAP
             if (result == VMAP_LOAD_RESULT_ERROR)
                 break;
 
-            InstanceTreeMap instanceTrees;
-            ((VMapManager2*)vmapManager)->getInstanceMapTree(instanceTrees);
-
-            if (!instanceTrees[mapID])
+            auto tree = vmapManager.ReadMapTree(mapID);
+            if (!tree)
                 break;
 
-            ModelInstance* models = NULL;
+            ModelInstance const* models = nullptr;
             uint32 count = 0;
-            instanceTrees[mapID]->getModelInstances(models, count);
+            tree->getModelInstances(models, count);
 
             if (!models)
                 break;
@@ -773,8 +771,7 @@ namespace MMAP
         }
         while (false);
 
-        vmapManager->unloadMap(mapID, tileX, tileY);
-        delete vmapManager;
+        vmapManager.unloadMap(mapID, tileX, tileY);
 
         return retval;
     }
