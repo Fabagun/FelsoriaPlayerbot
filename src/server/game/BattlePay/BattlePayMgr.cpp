@@ -390,7 +390,7 @@ auto BattlepayManager::ProductFilter(Product product) -> bool
     if (product.ClassMask && (player->getClassMask() & product.ClassMask) == 0)
         return false;
 
-    if (product.ProductID == CharacterService::Level110ProductId && product.WebsiteType == CharacterBoost)
+    if (CharacterService::GetBoostLevel(product.ProductID) && product.WebsiteType == CharacterBoost)
         return !player->IsPlayerBot() && !_session->IsAccountBotSession();
 
     for (auto& itr : product.Items)
@@ -857,8 +857,8 @@ bool BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCha
 {
     uint32 const accountId = _session->GetAccountId();
     Player* onlineBoostTarget = _session->GetPlayer();
-    bool const boost110 = productId == CharacterService::Level110ProductId;
-    bool const applyInGame = boost110 && onlineBoostTarget && onlineBoostTarget->GetGUID() == targetCharGuid;
+    bool const levelBoost = CharacterService::GetBoostLevel(productId) != 0;
+    bool const applyInGame = levelBoost && onlineBoostTarget && onlineBoostTarget->GetGUID() == targetCharGuid;
     auto const characterInfo = sWorld->GetCharacterInfo(targetCharGuid);
 
     if (!applyInGame && (!characterInfo || characterInfo->AccountId != accountId))
@@ -871,25 +871,25 @@ bool BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCha
         return false;
     }
 
-    if (boost110 && (_session->IsAccountBotSession() || _session->IsBotSession()))
+    if (levelBoost && (_session->IsAccountBotSession() || _session->IsBotSession()))
         return false;
 
-    if (boost110 && LoginDatabase.PQuery("SELECT id FROM account_character_boost WHERE account_id=%u "
+    if (levelBoost && LoginDatabase.PQuery("SELECT id FROM account_character_boost WHERE account_id=%u "
         "AND target_guid=" UI64FMTD " AND state=1 LIMIT 1", accountId, targetCharGuid.GetCounter()))
         return false;
 
     if (applyInGame)
     {
-        if (!sCharacterService->CanStartLevel110Boost(onlineBoostTarget))
+        if (!sCharacterService->CanStartLevelBoost(onlineBoostTarget, productId))
             return false;
         if (!specId)
-            specId = uint16(sCharacterService->ResolveLevel110BoostSpec(onlineBoostTarget));
+            specId = uint16(sCharacterService->ResolveLevelBoostSpec(onlineBoostTarget));
         ChrSpecializationEntry const* spec = sChrSpecializationStore.LookupEntry(specId);
         if (!spec || spec->ClassID != onlineBoostTarget->getClass())
             return false;
     }
 
-    if (productId == 100)
+    if (productId == CharacterService::Level100ProductId && !applyInGame)
     {
         QueryResult levelResult=CharacterDatabase.PQuery("SELECT level FROM characters WHERE guid=" UI64FMTD
             " AND account=%u",targetCharGuid.GetCounter(),accountId);
@@ -966,7 +966,7 @@ bool BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCha
     assignResponse.unkint2 = 0;
     _session->SendPacket(assignResponse.Write());
 
-    if (boost110)
+    if (levelBoost)
         SendBattlePayDistribution(productId, DistributionStatus::BATTLE_PAY_DIST_STATUS_ADD_TO_PROCESS,
             distributionId, targetCharGuid);
     else
@@ -998,7 +998,7 @@ bool BattlepayManager::AssignDistributionToCharacter(ObjectGuid const& targetCha
 void BattlepayManager::Update(uint32 diff)
 {
     auto& data = _actualTransaction;
-    if (data.ProductID == CharacterService::Level110ProductId || _session->IsFelsoriaArtifactPurchase(data.PurchaseID))
+    if (CharacterService::GetBoostLevel(data.ProductID) || _session->IsFelsoriaArtifactPurchase(data.PurchaseID))
         return;
     auto& product = sBattlePayDataStore->GetProduct(data.ProductID);
 
