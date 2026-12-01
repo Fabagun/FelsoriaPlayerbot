@@ -1630,6 +1630,11 @@ void Guild::SendQueryResponse(WorldSession* session)
     response.Info = boost::in_place();
     response.Info->GuildGUID = GetGUID();
     response.Info->VirtualRealmAddress = GetVirtualRealmAddress();
+    // Regional guilds are shared across the local Felsoria virtual realms.
+    if (sWorld->FelsoriaPlayerRealmsEnabled() && session->FelsoriaRealmFilterRequired() &&
+        sRegionalGuildMgr.ProtectedGuild(GetId()))
+        response.Info->VirtualRealmAddress = Battlenet::RealmHandle(
+            realm.Id.Region, realm.Id.Site, session->GetFelsoriaSelectedRealm()).GetAddress();
     response.Info->EmblemStyle = m_emblemInfo.GetStyle();
     response.Info->EmblemColor = m_emblemInfo.GetColor();
     response.Info->BorderStyle = m_emblemInfo.GetBorderStyle();
